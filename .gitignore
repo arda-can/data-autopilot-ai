@@ -18,3 +18,8 @@ data/product_category_name_translation.csv
 .idea/
 Thumbs.db
 .DS_Store
+
+# Yerel yapay zekâ asistanı ayarları
+CLAUDE.md
+.cursorrules
+.github/copilot-instructions.md
