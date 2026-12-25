@@ -1,6 +1,6 @@
 # Data Autopilot AI — Güncel Durum, Açık Konular ve Yol Haritası
 
-**Son güncelleme:** 16 Kasım 2026
+**Son güncelleme:** 25 Aralık 2026
 
 Bu belgenin ilk dört bölümü projenin **bugünkü** durumunu anlatır. 10 Kasım 2026'daki ilk analiz, olduğu gibi korunarak en sondaki **Ek A**'ya taşındı; oradaki "test yok", "CI yok" ve eski mimari akışı gibi ifadeler o günkü durumu anlatır, bugün geçerli değildir.
 
@@ -16,7 +16,7 @@ Bir CSV/Excel dosyası ya da `data/` klasöründeki birbirine bağlı tablolar v
 - Türkçe sorulara filtre ve tarih kırılımıyla cevap verir, her cevabın eşdeğer pandas ve SQL kodunu gösterir;
 - bunların tümünü HTML ve PDF yönetici raporuna koyar.
 
-**Test ve CI:** 381 test (pytest), bunların 14'ü Streamlit AppTest ile uçtan uca arayüz testi (çoğu `tests/test_app_e2e.py`). GitHub Actions her push'ta Python 3.13 ile çalıştırır. Bağımlılık sürümleri `requirements.txt` içinde sabit.
+**Test ve CI:** 542 test (pytest), bunların 15'i Streamlit AppTest ile uçtan uca arayüz testi (çoğu `tests/test_app_e2e.py`). GitHub Actions her push'ta Python 3.13 ile çalıştırır. Bağımlılık sürümleri `requirements.txt` içinde sabit.
 
 ## 2. Güncel mimari
 
@@ -34,9 +34,11 @@ Bir CSV/Excel dosyası ya da `data/` klasöründeki birbirine bağlı tablolar v
 | `core/automl.py` | Çapraz doğrulamayla seçim, ayrı test, zaman bölmesi, tahmin anı, sızıntı uyarısı |
 | `core/explain.py` | Kısmi bağımlılık ve what-if |
 | `core/timeseries.py` | Zaman serisi otopilotu |
+| `core/ets.py` | Toplamsal hatalı ETS: kesin en çok olabilirlik, AICc, tahmin aralığı (yalnızca numpy/scipy) |
 | `core/drift.py` | Dönem karşılaştırması |
 | `core/relations.py` | Çoklu tablo keşfi ve birleştirme |
-| `core/chat.py` | Doğal dil sorgu planı, filtreler, pandas/SQL karşılığı |
+| `core/chat.py` | Sorgu planını çalıştırma, özet cümlesi, pandas/SQL karşılığı |
+| `core/chat_parser.py` | Türkçe soruyu kurallarla sorgu planına çevirme (API anahtarı olmadan) |
 | `core/rules.py` | Kullanıcı tanımlı veri kuralları, öneriler, iş kuralı uyumu |
 | `core/customers.py` | RFM segmentleri, kohort tutundurma, tarihsel müşteri değeri |
 | `core/rootcause.py` | "Neden değişti?": metrik değişiminin boyut katkılarına tam ayrıştırılması |
@@ -75,7 +77,7 @@ flowchart TD
 | Y2 — pandas 3 dtype, sürümsüz bağımlılıklar | ✅ | `is_text_series`; sürümler sabit |
 | Y3 — "id" alt dizesi | ✅ | `is_identifier_name`, kelime eşleşmesi |
 | Y4 — LLM planına korkuluk ve hata görünürlüğü | ◐ | JSON yolu düzeltildi, hatalar ve plan kaynağı görünür, veri koruma kontrolü var; Gemini gerçek anahtarla test edilmedi (sahte SDK testleri var) |
-| Y5 — test, git, README, CI | ✅ | 381 test, GitHub Actions |
+| Y5 — test, git, README, CI | ✅ | 542 test, GitHub Actions |
 | Y6 — yanıltıcı AutoML sonuçları | ✅ | Taban model, çapraz doğrulamayla seçim, ayrı test, zaman bölmesi, tahmin anı, sızıntı uyarısı |
 | O1 — alan kuralları | ✅ | `core/rules.py`: altı sınırlı kural türü, veriden öneri, Gemini önerisi (şema + veri doğrulaması), ihlal indirme |
 | O2 — audit örnekleri | ✅ | Değişen satırlardan, satır numaralarıyla |
@@ -85,13 +87,25 @@ flowchart TD
 | O6 — kalite skoru doğruluğu ölçmüyor | ✅ | Skor "yapısal hijyen" olarak adlandırıldı; doğruluk ayrı "iş kuralı uyumu" skoruyla ölçülüyor |
 | O7 — grafik yorumları | ✅ | Küme sayısı silüetle; ham zaman grafiği yerine zaman serisi bölümü |
 | O8 — bellek/performans | ◐ | Baştaki sıfır taraması dosyayı iki kez okur (1M satırda ~1,5 sn) |
-| O9 — Smart App Control | ⬜ | Ortam sorunu; ilk yüklemede DLL engeli |
-| D1 — İngilizce metinler | ◐ | Leaderboard metrik adları (`R2 Score`, `Accuracy`) hâlâ İngilizce |
+| O9 — Smart App Control | ✅ | Engel kalıcı hale geldi ve tarih sütunu olan her veride uygulamayı çökertiyordu; ETS modeli `core/ets.py` içinde yazıldı, engellenen modül artık yüklenmiyor |
+| D1 — İngilizce metinler | ✅ | Metrik, problem tipi, eksen ve tarih özelliği adları Türkçe; Streamlit'in "Upload" düğmesi ve scikit-learn model adları kaldı |
 | D2 — örnek veri | ✅ | `core/demo_data.py`: sentetik e-ticaret demosu (PII, öğrenilebilir sinyal, kayma, A/B, kayıtlı ihlaller) |
 | D3 — ölü kod | ✅ | |
 | D4–D9 — bakım | ⬜ | if/elif dağıtım, eager import, API anahtarı yalnızca metin kutusundan, dağınık eşikler, Türkçe/İngilizce alan adı karışıklığı |
 
 İnceleme turlarında bulunup düzeltilen ek hatalar (her biri regresyon testiyle): zaman serisinde ortadaki boşluk, hafta sonu "kesim" sanılması ve Şubat kapsaması; drift'te sabit referansta PSI = 0; birleştirmede boş anahtarların eşleşmesi ve tam sayı ölçülerin kaybı; sohbette alt dize filtreleri, filtrelenen ölçünün sorulamaması ve `!=`'in SQL ile farklı sonuç vermesi; CSV'de tırnak içindeki ayraçlar.
+
+**25 Aralık 2026 turu** (uygulama gerçek sorularla, bozuk tablolarla ve ekran görüntüleriyle sınandı; her düzeltmenin regresyon testi var):
+
+- *Çökme:* Windows, statsmodels'in bir DLL'ini engellediği için tarih sütunu olan her veri hata veriyordu. ETS modeli projeye yazıldı; statsmodels ile aynı olabilirliği ve tahmini verdiği dört seride doğrulandı.
+- *Gizlilik:* e-posta ve telefon güneş patlaması grafiğine, oradan rapora giriyordu; "Müşteri" gibi sütunlardaki kişi adları LLM'e gidiyordu. Hassas sütun denetimi artık ada ve içeriğe birlikte bakar.
+- *Sessiz veri hatası:* ABD biçimli tarihlerde gün ile ay yer değiştiriyordu (bir yılın 366 gününden 132'si); saat dilimli ve okunamayan tarihler iz bırakmadan kayboluyordu; yalnızca boşluk içeren hücreler dolu sayılıyordu.
+- *Dayanıklılık:* tek bir sonsuz değer (`inf`) ya da "Küme" adlı bir sütun tüm analizi durduruyordu; iki kayıttan "güçlü ilişki" bulgusu çıkıyordu. Sonsuz değerler artık eksik sayılıp kaydediliyor, 10 kayıttan azı için bulgu yazılmıyor.
+- *Tanıma:* sayısal müşteri numarası, 0/1 deney grubu ve 0/1 hedef tanınmıyordu; mantıksal özellikler AutoML'i durduruyordu; büyük harfli Türkçe başlıklar ve "ürün_adı" yanlış sınıflanıyordu.
+- *Okuma:* `|` ayracı, UTF-16, çok sayfalı Excel ve sayı/tarih başlıklı Excel desteklendi.
+- *Sohbet:* çözümleyici yeniden yazıldı. Koşulu atlayıp yanlış sayı vermek yerine anlamadığını söyler; pay, farklı değer sayısı, "en az" ve göreli tarih soruları eklendi.
+- *Hesap ve sunum:* "kümülatif" müşteri değeri eğrisi ay ilerledikçe düşebiliyordu; grafik bulguları ölçüm içermeyen kalıp cümlelerdi; tablolarda sayılar metin gibi sıralanıyordu; adında `$` geçen sütunlar formüle dönüşüyordu; karşılaştırılamayan sütunun PSI değeri 0 görünüyordu.
+- *Gemini:* varsayılan model `gemini-2.5-flash` 1 Aralık 2026'da kapatıldı ([Google duyurusu](https://ai.google.dev/gemini-api/docs/deprecations)); yerine `gemini-3.5-flash-lite` kullanılıyor ve `AUTOPILOT_GEMINI_MODEL` ortam değişkeniyle değiştirilebiliyor.
 
 ## 4. Açık konular ve yol haritası
 
@@ -101,6 +115,7 @@ flowchart TD
 - AutoML tek tabloda en fazla 10.000 satırlık örneklemle eğitilir; rapor bunu belirtir.
 - Gösterilen SQL PostgreSQL söz dizimidir; tarih ve medyan dışındaki işlemler testte SQLite'ta pandas ile karşılaştırılır.
 - Gemini yolu gerçek anahtarla doğrulanmadı.
+- `core/ets.py` ile statsmodels karşılaştırma testi, statsmodels'in yüklenebildiği ortamda (ör. CI) çalışır; Smart App Control açık makinede atlanır.
 
 **Onaylı iş planı** (19 Kasım 2026; veri analisti işvereni gözüyle, sırayla):
 
@@ -116,7 +131,7 @@ flowchart TD
 
 Tasarım kısıtları: veri kuralları serbest ifade metni değil sınırlı tiplerdir (aralık, benzersiz, boş olamaz, izinli değerler, desen, iki sütun karşılaştırması); `eval` yoktur, LLM yalnızca bu şemayla kural önerir.
 
-**Ertelenen adaylar:** DuckDB'de SQL çalıştırma (gösterilen SQL'in çalıştırılmaması kuralını değiştirir), analiz tarifleri, KPI paneli, analiz geçmişi, veri sözlüğü ve BI dışa aktarımı, yeni dosyaya toplu tahmin, otomatik izleme, veritabanı bağlantısı, metrik adlarının Türkçeleştirilmesi (D1), Python API ve CLI (Ek A, 4.6), Word raporu.
+**Ertelenen adaylar:** DuckDB'de SQL çalıştırma (gösterilen SQL'in çalıştırılmaması kuralını değiştirir), analiz tarifleri, KPI paneli, analiz geçmişi, veri sözlüğü ve BI dışa aktarımı, yeni dosyaya toplu tahmin, otomatik izleme, veritabanı bağlantısı, Python API ve CLI (Ek A, 4.6), Word raporu.
 
 ---
 
