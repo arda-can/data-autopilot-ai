@@ -21,7 +21,7 @@ from scipy import stats
 
 from core.columns import is_identifier_column, is_text_series
 from core.executor import ActionExecutor
-from core.formatting import decimal_tr, integer_tr, localize_figure
+from core.formatting import decimal_tr, integer_tr, localize_figure, percent_tr
 
 Status = Literal["yeşil", "sarı", "kırmızı"]
 
@@ -49,7 +49,7 @@ class ColumnDrift(BaseModel):
     column: str
     kind: Literal["sayısal", "kategorik", "metin"]
     status: Status
-    psi: float
+    psi: float | None  # dağılım karşılaştırılamadıysa None; 0 "fark yok" demektir
     test: str
     p_value: float | None = None
     missing_reference: float
@@ -125,7 +125,7 @@ def _num(value: float) -> str:
 def prepare_for_comparison(frame: pd.DataFrame) -> pd.DataFrame:
     """İkinci dosyayı ilkiyle aynı yapısal hijyenden geçirir (boşluk, para/sayı metni, tarih); istatistik öğrenmez."""
     executor = ActionExecutor()
-    prepared = executor.strip_whitespace(frame)
+    prepared = executor.blank_infinite_values(executor.strip_whitespace(executor.drop_saved_index(frame)))
     prepared = executor.clean_currency_and_numeric_strings(prepared)
     return executor.parse_datetime_columns(prepared)
 
@@ -230,7 +230,7 @@ class DriftEngine:
             else:
                 drifts.append(drift)
 
-        drifts.sort(key=lambda item: (-_SEVERITY[item.status], -item.psi))
+        drifts.sort(key=lambda item: (-_SEVERITY[item.status], -(item.psi or 0.0)))
         counts = {status: sum(item.status == status for item in drifts) for status in ("kırmızı", "sarı", "yeşil")}
         report = DriftReport(
             reference_label=reference_label,
@@ -245,7 +245,7 @@ class DriftEngine:
         )
         return DriftResult(
             report=report,
-            figure=self._psi_figure(drifts) if drifts else None,
+            figure=self._psi_figure(drifts) if any(item.psi is not None for item in drifts) else None,
             detail_figures={
                 item.column: self._detail_figure(item, reference[item.column], current[item.column],
                                                  reference_label, current_label)
@@ -299,7 +299,7 @@ class DriftEngine:
             return f"{column}: {reason}, karşılaştırılmadı."
         return ColumnDrift(
             column=column, kind=kind if kind in ("sayısal", "kategorik", "metin") else "metin",
-            status=_status_for(0.0, missing_change), psi=0.0, test="Yalnızca eksik oranı",
+            status=_status_for(0.0, missing_change), psi=None, test="Yalnızca eksik oranı",
             missing_reference=round(missing_ref, 4), missing_current=round(missing_cur, 4),
             reference_summary=f"eksik %{decimal_tr(missing_ref * 100)}",
             current_summary=f"eksik %{decimal_tr(missing_cur * 100)}",
@@ -330,7 +330,7 @@ class DriftEngine:
         ref_q1, ref_median, ref_q3 = (float(value) for value in reference.quantile([0.25, 0.5, 0.75]))
         cur_q1, cur_median, cur_q3 = (float(value) for value in current.quantile([0.25, 0.5, 0.75]))
         change = (
-            f" (%{decimal_tr((cur_median - ref_median) / abs(ref_median) * 100)})" if ref_median else ""
+            f" ({percent_tr((cur_median - ref_median) / abs(ref_median))})" if ref_median else ""
         )
         # Medyan sabitken de dağılımın şekli değişebilir; çeyrekler bunu görünür kılar.
         return (
@@ -391,7 +391,7 @@ class DriftEngine:
 
     @staticmethod
     def _psi_figure(drifts: list[ColumnDrift]) -> go.Figure:
-        ordered = drifts[:25][::-1]
+        ordered = [item for item in drifts if item.psi is not None][:25][::-1]
         figure = go.Figure(go.Bar(
             x=[item.psi for item in ordered], y=[item.column for item in ordered], orientation="h",
             marker={"color": [STATUS_COLORS[item.status] for item in ordered]}, name="PSI",

@@ -27,17 +27,18 @@ import pandas as pd
 import plotly.graph_objects as go
 from pydantic import BaseModel, Field
 
-from core.columns import _PERSON_NAME_TOKENS, is_identifier_name, is_text_series, name_tokens
+from core.columns import (
+    folded_tokens, has_token, is_identifier_name, is_key_like, is_person_name_column, is_text_series, value_text,
+    vocabulary,
+)
 
-_CUSTOMER_TOKENS = frozenset({"müşteri", "musteri", "customer", "client", "kullanıcı", "kullanici", "user",
-                              "üye", "uye", "member", "cari"})
-_ORDER_TOKENS = frozenset({"sipariş", "siparis", "order", "fatura", "invoice", "işlem", "islem", "fiş", "fis"})
-_DATE_TOKENS = frozenset({"sipariş", "siparis", "order", "purchase", "satış", "satis", "işlem", "islem",
-                          "fatura", "invoice", "alışveriş", "alisveris"})
+CUSTOMER_WORDS = vocabulary("müşteri", "customer", "client", "kullanıcı", "user", "üye", "member", "cari")
+ORDER_WORDS = vocabulary("sipariş", "order", "fatura", "invoice", "işlem", "fiş")
+_DATE_TOKENS = vocabulary("sipariş", "order", "purchase", "satış", "işlem", "fatura", "invoice", "alışveriş")
 _AMOUNT_PRIORITY = (
-    frozenset({"tutar", "tutarı", "tutari", "amount", "revenue", "gelir", "ciro", "total", "toplam"}),
-    frozenset({"payment", "ödeme", "odeme", "harcama", "spend", "sales", "satış", "satis"}),
-    frozenset({"price", "fiyat", "fiyatı", "fiyati", "value", "değer"}),
+    vocabulary("tutar", "tutarı", "amount", "revenue", "gelir", "geliri", "ciro", "cirosu", "total", "toplam"),
+    vocabulary("payment", "ödeme", "harcama", "harcaması", "spend", "sales", "satış"),
+    vocabulary("price", "fiyat", "fiyatı", "value", "değer", "değeri"),
 )
 WINDOW_OPTIONS = {"Tüm veri": None, "Son 12 ay": 12, "Son 6 ay": 6}
 CLV_HORIZONS = (3, 6, 12)
@@ -67,7 +68,8 @@ DEFINITIONS = {
     "kohort": "Kohort = ilk işlem ayı (tüm veri). k. ay tutundurma = kohorttan ilk işleminden k takvim ayı sonra en az "
               "bir işlem yapanların oranı. Gözlenemeyen hücreler boştur, 0 sayılmaz.",
     "clv": "Tarihsel müşteri değeri = edinimden sonraki ilk N ayda müşteri başına ortalama gelir; yalnızca N ayı tamamen "
-           "gözlenmiş müşteriler. Tahmin modeli değildir; gelir bazlıdır, kâr marjı içermez.",
+           "gözlenmiş müşteriler. Tahmin modeli değildir; gelir bazlıdır, kâr marjı içermez. Grafikteki eğri her ayın "
+           "ortalama gelirini o takvim ayı gözlenmiş müşterilerden alıp toplar; bu yüzden tablodan biraz farklı olabilir.",
 }
 
 
@@ -127,34 +129,44 @@ class CustomerAnalysis(BaseModel):
     clv_figure: go.Figure
 
 
-def _has(tokens: list[str], vocabulary: frozenset) -> bool:
-    return bool(set(tokens) & vocabulary)
+def is_customer_key(series: pd.Series, name: object) -> bool:
+    """Müşteri/sipariş anahtarı olabilecek sütun: kimlik adlı metin ya da tam sayı (17850 gibi numaralar)."""
+    if not is_key_like(series) or is_person_name_column(name):
+        return False
+    # Yalnızca "Müşteri" adlı bir metin sütunu da anahtardır; aynı adlı sayı sütunu müşteri sayısı olabilir.
+    return is_identifier_name(name) or (is_text_series(series) and folded_tokens(name) <= CUSTOMER_WORDS)
+
+
+def amount_columns(frame: pd.DataFrame) -> list[str]:
+    """Para tutarı taşıyan sayısal sütunlar, öncelik sırasıyla (tutar/ciro, ödeme/harcama, fiyat)."""
+    amounts: list[str] = []
+    for words in _AMOUNT_PRIORITY:
+        amounts += [
+            str(column) for column in frame.columns
+            if pd.api.types.is_numeric_dtype(frame[column]) and not pd.api.types.is_bool_dtype(frame[column])
+            and has_token(column, words) and not is_identifier_name(column) and str(column) not in amounts
+        ]
+    return amounts
 
 
 def detect_customer_columns(frame: pd.DataFrame) -> CustomerColumns | None:
     """Müşteri, tarih ve tutar sütunlarını ad ve içerikten bulur; biri yoksa None (arayüz elle seçtirir)."""
     customers, orders = [], []
     for column in frame.columns:
-        series, tokens = frame[column], name_tokens(column)
-        if not is_text_series(series) or not is_identifier_name(column) or _has(tokens, _PERSON_NAME_TOKENS):
+        series = frame[column]
+        if not is_customer_key(series, column):
             continue
         present = series.dropna()
         if present.empty:
             continue
         repeat_ratio = len(present) / present.nunique()
-        if _has(tokens, _CUSTOMER_TOKENS) and repeat_ratio >= 1.05 and present.nunique() >= 20:
+        if has_token(column, CUSTOMER_WORDS) and repeat_ratio >= 1.05 and present.nunique() >= 20:
             customers.append(str(column))
-        elif _has(tokens, _ORDER_TOKENS):
+        elif has_token(column, ORDER_WORDS):
             orders.append(str(column))
     dates = [str(column) for column in frame.columns if pd.api.types.is_datetime64_any_dtype(frame[column])]
-    dates.sort(key=lambda column: (not _has(name_tokens(column), _DATE_TOKENS), frame[column].isna().mean()))
-    amounts: list[str] = []
-    for vocabulary in _AMOUNT_PRIORITY:
-        amounts += [
-            str(column) for column in frame.columns
-            if pd.api.types.is_numeric_dtype(frame[column]) and not pd.api.types.is_bool_dtype(frame[column])
-            and _has(name_tokens(column), vocabulary) and str(column) not in amounts
-        ]
+    dates.sort(key=lambda column: (not has_token(column, _DATE_TOKENS), frame[column].isna().mean()))
+    amounts = amount_columns(frame)
     if not (customers and dates and amounts):
         return None
     return CustomerColumns(customer=customers[0], date=dates[0], amount=amounts[0], order=orders[0] if orders else None)
@@ -183,7 +195,7 @@ def transactions_from(frame: pd.DataFrame, columns: CustomerColumns) -> tuple[pd
         ).reset_index()
         data = pd.concat([merged, data[~has_order]], ignore_index=True)[["customer", "date", "amount"]]
         data = data.sort_values("date", kind="stable")
-    data["customer"] = data["customer"].astype(str)
+    data["customer"] = value_text(data["customer"])
     if data.empty:
         raise ValueError("Müşteri, tarih ve pozitif tutarı birlikte dolu kayıt yok.")
     return data.reset_index(drop=True), excluded
@@ -292,6 +304,8 @@ def historical_value(
     if group_rows:
         by_group = pd.DataFrame(group_rows)
         by_group = by_group[by_group["Müşteri"] >= MIN_GROUP_CUSTOMERS]
+    # Her ayın katkısı yalnızca o ayı gözlenmiş müşterilerden alınır ve toplanır. Toplamı her ay farklı bir
+    # müşteri kümesinden hesaplamak "kümülatif" eğriyi düşürüyordu.
     curve: list[float] = []
     offset_months = ((transactions["date"].dt.year - acquisition.dt.year) * 12
                      + transactions["date"].dt.month - acquisition.dt.month)
@@ -300,8 +314,8 @@ def historical_value(
         eligible = observed_months[observed_months >= month].index
         if len(eligible) < MIN_GROUP_CUSTOMERS:
             break
-        inside = transactions["customer"].isin(eligible) & (offset_months <= month)
-        curve.append(float(transactions.loc[inside, "amount"].sum() / len(eligible)))
+        inside = transactions["customer"].isin(eligible) & (offset_months == month)
+        curve.append((curve[-1] if curve else 0.0) + float(transactions.loc[inside, "amount"].sum() / len(eligible)))
     return rows, by_group, curve
 
 
@@ -358,7 +372,7 @@ class CustomerAnalyzer:
                 raise ValueError(f"“{group_column}” sütunu veride yok.")
             valid = frame[columns.customer].notna() & frame[columns.date].notna()
             ordered = frame.loc[valid].sort_values(columns.date, kind="stable")
-            groups = ordered.groupby(ordered[columns.customer].astype(str))[group_column].first().astype(str)
+            groups = ordered.groupby(value_text(ordered[columns.customer]))[group_column].first().astype(str)
         clv_rows, clv_by_group, value_curve = historical_value(transactions, groups=groups)
 
         notes: list[str] = []

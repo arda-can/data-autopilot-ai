@@ -41,7 +41,7 @@ def test_change_is_split_exactly_and_concentrated_dimension_wins() -> None:
     ankara = next(item for item in city.groups if item.group == "Ankara")
     assert ankara.share_of_change == pytest.approx(1.0) and ankara.expected == pytest.approx(-80 * 0.2)
     assert report.dimensions[0].dimension == "şehir"  # İstanbul büyük ama değişmedi
-    assert "(%-8,0)" in report.headline and "en büyük katkı “Ankara”" in report.headline
+    assert "(-%8,0)" in report.headline and "en büyük katkı “Ankara”" in report.headline
 
 
 def test_uniform_change_has_no_surprise() -> None:
@@ -147,3 +147,10 @@ def test_report_section(demo_result: AutopilotResult) -> None:
     page = render_html(report, embed_plotly=False)
     assert "<h2>Neden Değişti?</h2>" in page and "“şehir” grupları" in page
     assert np.isfinite(cause.change) and render_pdf(report).startswith(b"%PDF")
+
+
+def test_personal_data_never_becomes_a_dimension() -> None:
+    frame = pd.DataFrame({"Müşteri": ["Ayşe Yılmaz", "Ali Kaya"] * 5, "iletişim": ["a@b.com", "c@d.com"] * 5,
+                          "üye_mi": [True, False] * 5, "kanal": ["web", "mağaza"] * 5})
+    dimensions, skipped = candidate_dimensions(frame)
+    assert dimensions == ["üye_mi", "kanal"] and len(skipped) == 2

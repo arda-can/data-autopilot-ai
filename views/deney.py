@@ -6,9 +6,9 @@ import pandas as pd
 import streamlit as st
 from pydantic import ValidationError
 
-from core.columns import is_text_series
-from core.experiment import ExperimentAnalyzer, ExperimentSpec, detect_experiment
-from core.formatting import decimal_tr, display_frame, integer_tr
+from core.columns import is_identifier_name, is_key_like, is_text_series, value_text
+from core.experiment import ExperimentAnalyzer, ExperimentSpec, detect_experiment, is_label_column
+from core.formatting import decimal_tr, display_table, escape_markdown, integer_tr, percent_tr
 from views.common import index_of, remember, remembered, require_result, stored_experiment
 
 ROW_LEVEL = "— satır düzeyi (her kayıt bağımsız) —"
@@ -23,7 +23,7 @@ st.caption(
 )
 
 group_options = [str(column) for column in cleaned.columns
-                 if is_text_series(cleaned[column]) and 2 <= cleaned[column].nunique() <= 10]
+                 if is_label_column(cleaned[column]) and 2 <= cleaned[column].nunique() <= 10]
 if not group_options:
     st.info("Deney analizi için 2–10 farklı değerli bir grup sütunu gerekir (ör. A/B).")
     st.stop()
@@ -33,7 +33,7 @@ default = remembered("experiment_spec", detected.model_dump() if detected else {
 left, middle, right = st.columns(3)
 group_column = left.selectbox("Grup sütunu", group_options, index=index_of(group_options, default.get("group_column")),
                               key="ab_group")
-labels = sorted(cleaned[group_column].dropna().astype(str).unique())
+labels = sorted(value_text(cleaned[group_column]).dropna().unique())
 control = middle.selectbox("Kontrol grubu", labels, index=index_of(labels, default.get("control")), key="ab_control")
 treatment_labels = [label for label in labels if label != control]
 treatment = right.selectbox("Deney grubu", treatment_labels,
@@ -60,12 +60,14 @@ if not metric_options:
 metric_column = middle.selectbox("Metrik sütunu", metric_options,
                                  index=index_of(metric_options, default.get("metric_column")), key="ab_metric")
 if kind == "oran":
-    values = sorted(cleaned[metric_column].dropna().astype(str).unique())
+    values = sorted(value_text(cleaned[metric_column]).dropna().unique())
     success_value = right.selectbox("Başarı değeri", values, index=index_of(values, default.get("success_value")),
                                     key="ab_success")
 
 unit_options = [ROW_LEVEL, *[str(column) for column in cleaned.columns
-                             if column not in (group_column, metric_column) and is_text_series(cleaned[column])
+                             if column not in (group_column, metric_column)
+                             and (is_text_series(cleaned[column])
+                                  or (is_identifier_name(column) and is_key_like(cleaned[column])))
                              and cleaned[column].nunique() > 20]]
 with st.expander("Birim, beklenen dağılım ve güç ayarları", expanded=False):
     left, right = st.columns(2)
@@ -107,15 +109,15 @@ outcome = stored_experiment(spec)
 if outcome is None:
     st.stop()
 if isinstance(outcome, str):
-    st.warning(outcome)
+    st.warning(escape_markdown(outcome))
     st.stop()
 report = outcome.report
 if report.srm.alarm:
-    st.error(report.verdict)
+    st.error(escape_markdown(report.verdict))
 elif report.significant:
-    st.success(report.verdict)
+    st.success(escape_markdown(report.verdict))
 else:
-    st.warning(report.verdict)
+    st.warning(escape_markdown(report.verdict))
 
 metric_scale = 100 if spec.metric_kind == "oran" else 1
 prefix = "%" if spec.metric_kind == "oran" else ""
@@ -123,7 +125,7 @@ metrics = st.columns(4)
 metrics[0].metric(f"Kontrol ({report.control.label})", f"{prefix}{decimal_tr(report.control.mean * metric_scale, 2)}")
 metrics[1].metric(f"Deney ({report.treatment.label})", f"{prefix}{decimal_tr(report.treatment.mean * metric_scale, 2)}")
 metrics[2].metric(
-    "Göreli fark", "—" if report.relative_lift is None else f"%{decimal_tr(report.relative_lift * 100)}",
+    "Göreli fark", "—" if report.relative_lift is None else percent_tr(report.relative_lift),
     help="Güven aralığı yaklaşık; kontrol ortalamasının belirsizliğini yok sayar.",
 )
 metrics[3].metric("p-değeri", "< 0,001" if report.p_value < 0.001 else decimal_tr(report.p_value, 3))
@@ -152,16 +154,16 @@ for line in lines:
     st.write(line)
 
 st.dataframe(
-    display_frame(pd.DataFrame([
+    display_table(pd.DataFrame([
         {"Grup": f"{group.label} ({role})", "Birim": group.units, "Kayıt": group.rows, "Ortalama": group.mean,
          "Std. sapma": group.sd, "GA alt": group.ci_low, "GA üst": group.ci_high}
         for group, role in ((report.control, "kontrol"), (report.treatment, "deney"))
     ])),
     width="stretch", hide_index=True,
 )
-st.caption(f"Test: {report.test_name} · analiz birimi: {report.analysis_unit} · fark güven aralığı "
+st.caption(f"Test: {report.test_name} · analiz birimi: {escape_markdown(report.analysis_unit)} · fark güven aralığı "
            f"{decimal_tr(report.ci_low * metric_scale, 3)} – {decimal_tr(report.ci_high * metric_scale, 3)}"
            + (" puan" if spec.metric_kind == "oran" else ""))
 for note in report.notes:
-    st.caption(f"Not: {note}")
+    st.caption(escape_markdown(f"Not: {note}"))
 st.caption(report.method_note)

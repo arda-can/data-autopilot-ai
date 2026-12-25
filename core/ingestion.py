@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
 import os
 import zipfile
 from collections import Counter
+from datetime import date, datetime
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,7 @@ import pandas as pd
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 ENCODINGS = ("utf-8", "cp1254", "iso-8859-9")
 # Eşitlikte sıradaki önce gelir: Türkçe verilerde ondalık virgül yaygın olduğu için ";" virgülden önce.
-DELIMITERS = ("\t", ";", ",")
+DELIMITERS = ("\t", ";", "|", ",")
 _DELIMITER_SAMPLE_LINES = 50
 
 
@@ -68,7 +70,10 @@ def detect_encoding(raw: bytes) -> str:
 
     chardet küçük cp1254 dosyalarda başka bir kodlama tahmin edebiliyor ("şehir" → "˛ehir"); çözülebilmek
     tek başına doğruluk kanıtı olmadığından Türkçe harf sayısı belirleyicidir, eşitlikte chardet tahmini.
+    UTF-16 (Excel'in "Unicode Metin" kaydı) baştaki bayt sırası işaretinden tanınır.
     """
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
     try:
         raw.decode("utf-8")
         return "utf-8"
@@ -126,8 +131,49 @@ def _leading_zero_columns(raw: bytes, encoding: str, delimiter: str) -> dict[str
     }
 
 
-def read_tabular_file(source: Any, filename: str | None = None) -> pd.DataFrame:
-    """CSV veya Excel kaynağını otomatik encoding/ayraç ile okur; hataları Türkçe `ValueError` olarak verir."""
+def excel_sheets(source: Any, filename: str | None = None) -> list[str]:
+    """Excel dosyasındaki veri içeren sayfaların adları; Excel değilse ya da açılamıyorsa boş liste.
+
+    Açılamayan dosyanın nedeni burada değil, `read_tabular_file` çağrısında bildirilir.
+    """
+    name = filename or getattr(source, "name", str(source))
+    if Path(name).suffix.lower() != ".xlsx":
+        return []
+    try:
+        with pd.ExcelFile(BytesIO(_read_bytes(source))) as book:
+            return [str(sheet) for sheet in book.sheet_names if not book.parse(sheet, nrows=1).columns.empty]
+    except (ValueError, KeyError, OSError, zipfile.BadZipFile):
+        return []
+
+
+def _header_text(value: Any) -> str:
+    if isinstance(value, datetime) and value.time() == datetime.min.time():
+        value = value.date()
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _with_text_headers(frame: pd.DataFrame) -> pd.DataFrame:
+    """Sayı ya da tarih olan Excel başlıklarını (2023, 2024) metne çevirir; çakışan adlar `.1` ile ayrılır."""
+    names: list[str] = []
+    for value in frame.columns:
+        base = name = _header_text(value)
+        repeat = 0
+        while name in names:
+            repeat += 1
+            name = f"{base}.{repeat}"
+        names.append(name)
+    return frame.set_axis(names, axis=1)
+
+
+def read_tabular_file(source: Any, filename: str | None = None, sheet: str | None = None) -> pd.DataFrame:
+    """CSV veya Excel kaynağını otomatik encoding/ayraç ile okur; hataları Türkçe `ValueError` olarak verir.
+
+    `sheet` verilmezse Excel dosyasının veri içeren ilk sayfası okunur.
+    """
     name = filename or getattr(source, "name", str(source))
     suffix = Path(name).suffix.lower()
     if suffix == ".xls":
@@ -139,8 +185,10 @@ def read_tabular_file(source: Any, filename: str | None = None) -> pd.DataFrame:
         raise ValueError(f"“{name}” boş bir dosya.")
     try:
         if suffix == ".xlsx":
+            sheets = excel_sheets(raw, name)
             try:
-                return pd.read_excel(BytesIO(raw))
+                chosen = sheet if sheet is not None else (sheets[0] if sheets else 0)
+                return _with_text_headers(pd.read_excel(BytesIO(raw), sheet_name=chosen))
             except ValueError as exc:
                 raise ValueError(f"“{name}” Excel dosyası olarak açılamadı: {exc}") from exc
         encoding = detect_encoding(raw)

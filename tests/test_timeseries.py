@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -281,3 +283,12 @@ def test_partial_last_month_is_still_dropped() -> None:
     days = pd.date_range("2023-01-01", "2023-03-10", freq="D")
     built = TimeSeriesEngine._build(pd.DataFrame({"date": days + pd.Timedelta(hours=12)}), _SPECS["M"])
     assert built.series.index[-1] == pd.Timestamp("2023-02-01") and built.trailing_removed == 1
+
+
+def test_missing_statsmodels_component_is_reported_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regresyon: engellenen bir statsmodels bileşeni bütün uygulamayı ImportError ile düşürüyordu."""
+    monkeypatch.setitem(sys.modules, "statsmodels.tsa.seasonal", None)
+    days = pd.date_range("2024-01-01", periods=200)
+    frame = pd.DataFrame({"tarih": np.repeat(days, 3 + days.dayofweek), "not": "x"})
+    with pytest.raises(ValueError, match="statsmodels bileşeni bu bilgisayarda yüklenemedi"):
+        TimeSeriesEngine().analyze(frame)

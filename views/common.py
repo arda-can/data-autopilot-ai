@@ -20,6 +20,7 @@ from core.autopilot import AutopilotEngine, AutopilotResult
 from core.automl import AutoMLEngine
 from core.customers import CustomerAnalysis, CustomerAnalyzer, CustomerColumns, detect_customer_columns
 from core.explain import ModelExplainer
+from core.formatting import escape_markdown
 from core.relations import RelationFinder, load_tables
 from core.rules import DataRule, RuleReport, evaluate_rules, suggest_rules
 from core.timeseries import TimeSeriesEngine, date_columns
@@ -27,6 +28,10 @@ from core.timeseries import TimeSeriesEngine, date_columns
 MEMORY_PREFIX = "_hatirla_"
 NO_TARGET = "-- Hedef seçin --"
 DEFAULT_AUTOML_SETTINGS: tuple = (None, (), ())
+# Veri imzasıyla anahtarlanan hesap önbellekleri; veri değişince önceki verinin sonuçları bellekte tutulmaz.
+DATASET_CACHES = (
+    "timeseries_cache", "rule_suggestion_cache", "rule_cache", "customer_cache", "automl_cache", "explain_cache",
+)
 SINGLE_TABLE = "Tek tablo"
 
 
@@ -60,6 +65,8 @@ def set_dataset(frame, signature: str, name: str) -> None:
     st.session_state.data_signature = signature
     st.session_state.data_name = name
     st.session_state.autopilot_result = None
+    for cache in DATASET_CACHES:
+        st.session_state.pop(cache, None)
     forget_selections()
 
 
@@ -120,7 +127,7 @@ def require_result() -> AutopilotResult:
                 else:
                     st.session_state.autopilot_result = AutopilotEngine().run_full_autopilot(frame, api_key=api_key)
             except (ValueError, TypeError, KeyError) as exc:
-                st.error(f"Otopilot çalıştırılamadı: {exc}")
+                st.error(f"Otopilot çalıştırılamadı: {escape_markdown(exc)}")
                 st.stop()
     return st.session_state.autopilot_result
 

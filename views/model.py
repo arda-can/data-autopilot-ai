@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core.explain import PDP_NOTE, ModelExplainer
-from core.formatting import display_frame, integer_tr
+from core.formatting import PROBLEM_LABELS, display_table, escape_markdown, integer_tr, metric_label
 from core.timeseries import date_columns
 from views.common import (
     DEFAULT_AUTOML_SETTINGS, NO_TARGET, automl_for, automl_selection, explanation_for, remember, remembered,
@@ -69,25 +69,25 @@ if automl is None:
     st.info(automl_error or result.automl_message or "Uygun hedef sütun bulunamadığı için AutoML atlandı.")
     st.stop()
 
-st.write(f"**Problem tipi:** {automl.problem_type}")
+st.write(f"**Problem tipi:** {PROBLEM_LABELS.get(automl.problem_type, automl.problem_type)}")
 st.write(f"**En iyi model:** {automl.best_model}")
-(st.success if automl.beats_baseline and not automl.leakage_warnings else st.warning)(automl.verdict)
-st.caption(
+(st.success if automl.beats_baseline and not automl.leakage_warnings else st.warning)(escape_markdown(automl.verdict))
+st.caption(escape_markdown(
     f"Değerlendirme: {automl.split_method} · eğitim {integer_tr(automl.train_rows)} / test "
     f"{integer_tr(automl.test_rows)} satır · {automl.cv_folds} katlı çapraz doğrulama"
     + (f" · çıkarılan: {', '.join(automl.excluded_columns)}" if automl.excluded_columns else "")
     + (f" · tahmin anında bilindiği onaylanan: {', '.join(automl.acknowledged_columns)}"
        if automl.acknowledged_columns else "")
-)
+))
 for leakage_warning in automl.leakage_warnings:
-    st.warning(leakage_warning)
+    st.warning(escape_markdown(leakage_warning))
 if automl.leakage_warnings:
     st.caption(
         "Bu bilgi tahmin anında bilinmiyorsa “Değerlendirme ve tahmin anı ayarları” bölümünde modelden "
         "çıkarın; biliniyorsa onaylayın, uyarı kalkar."
     )
-st.subheader("Leaderboard")
-st.dataframe(display_frame(automl.leaderboard), width="stretch", hide_index=True)
+st.subheader("Model Karşılaştırması")
+st.dataframe(display_table(automl.leaderboard.rename(columns=metric_label)), width="stretch", hide_index=True)
 st.subheader("Özellik Önemi")
 st.plotly_chart(automl.figure, width="stretch")
 
@@ -96,14 +96,16 @@ if explanation is None:
     st.stop()
 st.subheader("Model neden böyle tahmin ediyor? (Kısmi bağımlılık)")
 if isinstance(explanation, str):
-    st.info(explanation)
+    st.info(escape_markdown(explanation))
     st.stop()
 st.caption(PDP_NOTE)
 for curve, curve_figure in zip(explanation.curves, explanation.figures):
     st.plotly_chart(curve_figure, width="stretch")
-    (st.warning if curve.interpretation.startswith("Uyarı") else st.write)(curve.interpretation)
+    (st.warning if curve.interpretation.startswith("Uyarı") else st.write)(
+        escape_markdown(curve.interpretation)
+    )
 for note in explanation.skipped:
-    st.caption(note)
+    st.caption(escape_markdown(note))
 if explanation.what_if_features:
     st.subheader("What-if: değerleri değiştirip tahmini görün")
     st.caption("Diğer özellikler tipik değerlerinde (sayısalda medyan, kategoride en sık değer) sabit tutulur.")
@@ -126,12 +128,12 @@ if explanation.what_if_features:
         try:
             prediction = ModelExplainer().what_if(automl, what_if_values)
         except ValueError as exc:
-            st.error(str(exc))
+            st.error(escape_markdown(exc))
         else:
-            st.success(prediction.text)
+            st.success(escape_markdown(prediction.text))
             if prediction.probabilities:
                 st.dataframe(
-                    display_frame(pd.DataFrame(
+                    display_table(pd.DataFrame(
                         [{"Sınıf": label, "Olasılık": value} for label, value in prediction.probabilities.items()]
                     )),
                     width="stretch", hide_index=True,

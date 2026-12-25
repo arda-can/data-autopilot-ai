@@ -8,8 +8,8 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from core.columns import is_identifier_name, is_text_series, name_tokens, numeric_text_ratio
-from core.formatting import decimal_tr
+from core.columns import fold, has_token, is_identifier_name, is_text_series, numeric_text_ratio, vocabulary
+from core.formatting import decimal_tr, integer_tr
 
 
 class DomainFinding(BaseModel):
@@ -29,17 +29,16 @@ _MAX_CATEGORY_VARIANT_VALUES = 5_000
 LOG_SCALE_SKEW = 2.0
 LOG_METHOD = "IQR (log ölçek)"
 
-_NONNEGATIVE_TOKENS = frozenset({
-    "yaş", "yas", "age", "fiyat", "price", "adet", "miktar", "quantity", "qty",
-    "count", "sayı", "sayisi", "sayısı", "ücret", "ucret", "tutar", "harcama",
-    "cost", "fee", "stok", "stock", "freight", "taksit", "installment", "installments",
-    "payment", "ödeme", "odeme", "weight", "ağırlık", "agirlik",
-})
+_NONNEGATIVE_TOKENS = vocabulary(
+    "yaş", "yaşı", "age", "fiyat", "fiyatı", "price", "adet", "adedi", "miktar", "miktarı", "quantity", "qty",
+    "count", "sayı", "sayısı", "ücret", "ücreti", "tutar", "tutarı", "harcama", "cost", "fee", "stok", "stock",
+    "freight", "taksit", "installment", "installments", "payment", "ödeme", "weight", "ağırlık", "ağırlığı",
+)
 
 
 def is_nonnegative_name(name: object) -> bool:
     """Sütun adı, doğası gereği negatif olamayan bir ölçüye (tutar, taksit, adet, yaş) işaret ediyor mu?"""
-    return bool(set(name_tokens(name)) & _NONNEGATIVE_TOKENS)
+    return has_token(name, _NONNEGATIVE_TOKENS)
 
 
 class ColumnHealth(BaseModel):
@@ -109,7 +108,8 @@ class DataHealthAnalyzer:
             for value, count in counts.items():
                 if not isinstance(value, str) or not count:
                     continue
-                folded = unicodedata.normalize("NFKD", value.casefold())
+                # Türkçe ı/i katlaması: "AYDIN", "Aydın" ve "Aydin" aynı kategorinin yazımlarıdır.
+                folded = unicodedata.normalize("NFKD", " ".join(fold(value).casefold().split()))
                 key = "".join(char for char in folded if not unicodedata.combining(char))
                 groups.setdefault(key, []).append(int(count))
             duplicates = [counts for counts in groups.values() if len(counts) > 1]
@@ -207,7 +207,7 @@ class DataHealthAnalyzer:
         if high_null:
             issues.append(f"%90 üzeri boş sütunlar: {', '.join(high_null)}.")
         if duplicates:
-            issues.append(f"{duplicates} mükerrer satır tespit edildi.")
+            issues.append(f"{integer_tr(duplicates)} mükerrer satır tespit edildi.")
         if possible_ids:
             issues.append(f"Olası kimlik sütunları: {', '.join(possible_ids)}.")
         if dirty_numeric:
@@ -215,9 +215,9 @@ class DataHealthAnalyzer:
         domain_findings = self.find_domain_violations(frame)
         category_variants = self.find_category_variants(frame)
         for finding in domain_findings:
-            issues.append(f"{finding.column}: {finding.count} negatif değer şüpheli; alan kuralı gereği negatif olmamalı. Değerler değiştirilmedi.")
+            issues.append(f"{finding.column}: {integer_tr(finding.count)} negatif değer şüpheli; alan kuralı gereği negatif olmamalı. Değerler değiştirilmedi.")
         for finding in category_variants:
-            issues.append(f"{finding.column}: aksan veya büyük/küçük harf farkıyla oluşmuş {finding.group_count} olası kategori kopyası grubu ({finding.affected_count} kayıt). Birleştirme öncesinde incelenmesi önerilir; değerler değiştirilmedi.")
+            issues.append(f"{finding.column}: aksan veya büyük/küçük harf farkıyla oluşmuş {finding.group_count} olası kategori kopyası grubu ({integer_tr(finding.affected_count)} kayıt). Birleştirme öncesinde incelenmesi önerilir; değerler değiştirilmedi.")
         return HealthReport(
             kalite_skoru=score, satır_sayısı=rows, sütun_sayısı=columns,
             eksik_veri_oranı=round(missing_ratio, 4), mükerrer_satır_sayısı=duplicates,

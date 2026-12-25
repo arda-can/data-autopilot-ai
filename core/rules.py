@@ -22,10 +22,12 @@ from typing import Callable, Literal
 import pandas as pd
 from pydantic import BaseModel, Field, model_validator
 
-from core.columns import _PERSON_NAME_TOKENS, is_identifier_name, is_text_series, name_tokens
+from core.columns import (
+    folded_tokens, is_identifier_name, is_person_name_column, is_text_series, value_text, vocabulary,
+)
 from core.health import is_nonnegative_name
 from core.metadata import DatasetMetadataCard
-from core.planner import PlanOrigin, failure_reason, request_structured
+from core.planner import GEMINI_MODEL, PlanOrigin, failure_reason, request_structured
 
 RuleKind = Literal["aralık", "benzersiz", "boş_olamaz", "izinli_değerler", "desen", "karşılaştırma"]
 CompareOperator = Literal["<", "<=", ">", ">=", "==", "!="]
@@ -59,10 +61,10 @@ _MATCH_WORKER = (
     "compiled = re.compile(data['pattern'])\n"
     "sys.stdout.buffer.write(json.dumps([compiled.fullmatch(v) is not None for v in data['values']]).encode('utf-8'))\n"
 )
-_RATIO_TOKENS = frozenset({"oran", "oranı", "orani", "rate", "ratio"})
-_EMAIL_TOKENS = frozenset({"email", "eposta", "mail"})
-_PHONE_TOKENS = frozenset({"telefon", "tel", "phone", "gsm", "cep"})
-_RATING_TOKENS = frozenset({"puan", "puanı", "puani", "skor", "skoru", "score", "rating", "yıldız", "yildiz"})
+_RATIO_TOKENS = vocabulary("oran", "oranı", "rate", "ratio")
+_EMAIL_TOKENS = vocabulary("email", "eposta", "mail")
+_PHONE_TOKENS = vocabulary("telefon", "tel", "phone", "gsm", "cep")
+_RATING_TOKENS = vocabulary("puan", "puanı", "skor", "skoru", "score", "rating", "yıldız")
 RARE_SHARE = 0.005  # metin önerileri için "seyrek" eşiği: kayıtların %0,5'i
 RARE_SCALE_SHARE = 0.001  # tam sayı ölçekleri için: uç ama geçerli değerler (ör. 1 puan) seyrek olabilir
 
@@ -247,8 +249,11 @@ def violation_mask(frame: pd.DataFrame, rule: DataRule) -> tuple[pd.Series, int]
             outside |= series > rule.maximum
         return present & outside.fillna(False).astype(bool), int(present.sum())
     if rule.kind == "izinli_değerler":
-        allowed = set(rule.values)
-        return present & ~series.astype(str).isin(allowed), int(present.sum())
+        if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+            # Sayılar sayı olarak karşılaştırılır: boş hücreli sütunda 3 değeri 3.0 olur, "3" metniyle eşleşmez.
+            numbers = pd.to_numeric(pd.Series(rule.values).str.replace(",", "."), errors="coerce").dropna()
+            return present & ~series.isin(numbers.tolist()), int(present.sum())
+        return present & ~value_text(series).isin(set(rule.values)), int(present.sum())
     if rule.kind == "desen":
         texts = series[present].astype(str)
         unique = list(dict.fromkeys(texts))
@@ -326,12 +331,12 @@ def suggest_rules(frame: pd.DataFrame) -> list[DataRule]:
     datetimes = [column for column in frame.columns if pd.api.types.is_datetime64_any_dtype(frame[column])]
     for column in frame.columns:
         series, name = frame[column], str(column)
-        tokens = set(name_tokens(column))
+        tokens = folded_tokens(column)
         present = series.dropna()
         numeric = pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series)
         if is_identifier_name(column) and is_text_series(series) and len(present) \
                 and present.nunique() / len(present) >= 0.99 \
-                and not tokens & (_EMAIL_TOKENS | _PHONE_TOKENS | _PERSON_NAME_TOKENS):
+                and not tokens & (_EMAIL_TOKENS | _PHONE_TOKENS) and not is_person_name_column(column):
             suggestions.append(DataRule(kind="benzersiz", column=name, source="öneri",
                                         reason="Ad bir kimlik/numara sütununa işaret ediyor ve değerlerin %99'undan fazlası tekil."))
             if series.isna().mean() < 0.01:
@@ -415,7 +420,7 @@ def _rule_prompt(card: DatasetMetadataCard) -> str:
 class GeminiRuleAdvisor:
     """Gemini'den yalnızca `DataRule` şemasıyla kural önerisi alır; her öneri veriye karşı doğrulanır."""
 
-    def __init__(self, api_key: str | None, model: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str | None, model: str = GEMINI_MODEL) -> None:
         self.api_key = api_key.strip() if api_key else ""
         self.model = model
         self.origin = PlanOrigin(source="yerel kurallar", reason="Gemini anahtarı yok; yalnızca yerel öneriler.")

@@ -157,3 +157,32 @@ def test_report_customer_section_has_no_customer_ids(demo_result: AutopilotResul
     assert "MUS-0" not in page and "Tarihsel müşteri değeri" in page
     assert any("tekrar eden" not in item and "birden fazla işlem" in item for item in report.headline)
     assert render_pdf(report).startswith(b"%PDF")
+
+
+def test_numeric_customer_and_order_numbers_are_detected() -> None:
+    """Regresyon: 17850 gibi sayısal müşteri numaraları bulunamıyor ve arayüzde seçilemiyordu."""
+    rng = np.random.default_rng(3)
+    frame = pd.DataFrame({
+        "CustomerID": rng.integers(17000, 17060, 400).astype(float), "InvoiceNo": rng.integers(1, 250, 400),
+        "InvoiceDate": pd.Timestamp("2024-01-01") + pd.to_timedelta(rng.integers(0, 300, 400), unit="D"),
+        "Customer Count": rng.integers(1, 90, 400), "Total Amount": rng.uniform(5, 50, 400),
+    })
+    frame.loc[::20, "CustomerID"] = None
+    columns = detect_customer_columns(frame)
+    assert columns.model_dump() == {"customer": "CustomerID", "date": "InvoiceDate", "amount": "Total Amount",
+                                    "order": "InvoiceNo"}
+    transactions, _ = transactions_from(frame, columns)
+    assert not transactions["customer"].str.contains(".", regex=False).any()  # "17850.0" değil "17850"
+
+
+def test_cumulative_revenue_curve_never_falls() -> None:
+    """Regresyon: eğri her ay farklı bir müşteri kümesinin toplamını çiziyordu; demo veride 13. aydan sonra düşüyordu."""
+    rows = []
+    for index in range(40):  # eski kohort: ayda 10
+        rows += [{"m": f"eski{index}", "t": pd.Timestamp(2024, month, 5), "a": 10.0} for month in range(1, 7)]
+    for index in range(40):  # yeni kohort: tek ve büyük alışveriş, yalnızca iki ay gözleniyor
+        rows.append({"m": f"yeni{index}", "t": pd.Timestamp(2024, 5, 5), "a": 100.0})
+    transactions = transactions_from(pd.DataFrame(rows), CustomerColumns(customer="m", date="t", amount="a"))[0]
+    _, _, curve = historical_value(transactions, horizons=(3,))
+    # 0. ay: (10 + 100) / 2; 1. ay: iki kohort da gözlenmiş, +10/2; sonrası yalnızca eski kohort: +10.
+    assert curve == pytest.approx([55, 60, 70, 80, 90, 100])

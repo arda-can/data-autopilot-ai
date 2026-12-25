@@ -14,15 +14,24 @@ from typing import Any
 import pandas as pd
 from pydantic import BaseModel, Field
 
-from core.columns import is_identifier_name, is_text_series, name_tokens
+from core.columns import fold, has_token, is_identifier_name, is_text_series, name_tokens, vocabulary
 
 PII_MASK = "[PII_MASKED]"
 _SAMPLE_COUNT = 5
-_SENSITIVE_TOKENS = frozenset({
-    "email", "eposta", "mail", "telefon", "tel", "phone", "gsm", "cep", "mobile", "iban",
-    "adres", "address", "kart", "card", "pasaport", "passport", "doğum", "dogum", "birth",
-    "birthday", "dob", "ssn", "şifre", "sifre", "password", "plaka",
-})
+_SENSITIVE_TOKENS = vocabulary(
+    "email", "eposta", "mail", "telefon", "telefonu", "tel", "phone", "gsm", "cep", "mobile", "iban",
+    "adres", "adresi", "address", "kart", "kartı", "card", "pasaport", "passport", "doğum", "birth",
+    "birthday", "dob", "ssn", "şifre", "password", "plaka",
+)
+# "Müşteri", "Hasta" gibi sütunlar çoğu kez kişi adı taşır; sütun adında "ad" kelimesi geçmez.
+_PERSON_NOUNS = vocabulary(
+    "müşteri", "customer", "client", "kullanıcı", "user", "üye", "member", "kişi", "person", "hasta", "patient",
+    "çalışan", "personel", "employee", "öğrenci", "student", "öğretmen", "teacher", "doktor", "doctor", "hekim",
+    "temsilci", "temsilcisi", "yetkili", "sorumlu", "danışman", "yolcu", "sürücü", "şoför", "alıcı", "satıcı",
+)
+_PERSON_NAME_VALUE = re.compile(r"[^\W\d_]{2,}(?:[ .'-]+[^\W\d_]{1,}\.?){1,3}")
+_CONTENT_SAMPLE = 200
+_CONTENT_SHARE = 0.5
 
 
 class ColumnMetadata(BaseModel):
@@ -66,7 +75,30 @@ class MetadataGenerator:
     @staticmethod
     def is_sensitive_name(name: object) -> bool:
         """Sütun adı kişisel veri ya da kimlik taşıdığına işaret ediyor mu?"""
-        return is_identifier_name(name) or bool(set(name_tokens(name)) & _SENSITIVE_TOKENS)
+        return is_identifier_name(name) or has_token(name, _SENSITIVE_TOKENS)
+
+    @classmethod
+    def is_sensitive_column(cls, series: pd.Series, name: object) -> bool:
+        """Ad ya da içerik kişisel veriye işaret ediyor mu? Grafik, boyut ve LLM örneklerinde bu ölçüt kullanılır.
+
+        İçerik iki durumda belirleyicidir: değerlerin çoğu e-posta/telefon/kimlik desenindeyse (adı "iletişim"
+        olsa bile) ve kişi bildiren bir sütunda ("Müşteri", "Satış Temsilcisi") değerler ad-soyad gibiyse.
+        """
+        if cls.is_sensitive_name(name):
+            return True
+        if not is_text_series(series):
+            return False
+        values = [str(value) for value in series.dropna().drop_duplicates().head(_CONTENT_SAMPLE)]
+        if not values:
+            return False
+        if sum(PII_MASK in cls.mask_pii(value) for value in values) >= _CONTENT_SHARE * len(values):
+            return True
+        tokens = [fold(token) for token in name_tokens(name)]
+        if not tokens or tokens[-1] not in _PERSON_NOUNS:
+            return False
+        return len(tokens) == 1 or (
+            sum(bool(_PERSON_NAME_VALUE.fullmatch(value.strip())) for value in values) >= _CONTENT_SHARE * len(values)
+        )
 
     @staticmethod
     def _shape(value: Any) -> str:
@@ -103,7 +135,7 @@ class MetadataGenerator:
             unique_ratio = float(series.nunique(dropna=True) / max(row_count, 1))
             numeric = pd.api.types.is_numeric_dtype(series)
             numeric_values = pd.to_numeric(present, errors="coerce") if numeric else pd.Series(dtype=float)
-            hidden = self.is_sensitive_name(name) or (
+            hidden = self.is_sensitive_column(series, name) or (
                 numeric and self._looks_like_numeric_identifier(numeric_values)
             )
             if hidden:

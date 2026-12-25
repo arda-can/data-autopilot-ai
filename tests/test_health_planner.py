@@ -33,3 +33,10 @@ def test_fallback_plan_never_proposes_statistical_actions() -> None:
     plan = GeminiPlanner(None).create_plan(frame)
     statistical = {"impute_median", "impute_mode", "cap_outliers_iqr"}
     assert not statistical & {item.action for item in plan.actions}
+
+
+def test_turkish_dotted_and_dotless_variants_are_one_category() -> None:
+    """Regresyon: "AYDIN"/"Aydın" ve "DİYARBAKIR"/"Diyarbakır" ayrı kategori sanılıyordu."""
+    values = ["AYDIN", "Aydın", "DİYARBAKIR", "Diyarbakır", "İzmir", "Mersin"]
+    finding = DataHealthAnalyzer().find_category_variants(pd.DataFrame({"şehir": values * 3}))[0]
+    assert (finding.group_count, finding.affected_count) == (2, 12)

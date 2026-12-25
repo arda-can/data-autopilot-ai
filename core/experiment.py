@@ -26,18 +26,20 @@ import plotly.graph_objects as go
 from pydantic import BaseModel, Field, model_validator
 from scipy import stats
 
-from core.columns import is_identifier_name, is_text_series, name_tokens
+from core.columns import (
+    POSITIVE_VALUES, has_token, is_identifier_name, is_key_like, is_text_series, value_text, vocabulary,
+)
+from core.formatting import percent_tr
 
 SRM_THRESHOLD = 0.001
 MIN_CELL_COUNT = 5  # bir grupta başarı/başarısızlık sayısı bunun altındaysa normal yaklaşım yerine kesin test
-_GROUP_TOKENS = frozenset({"deney", "grup", "grubu", "variant", "varyant", "experiment", "test", "ab", "arm",
-                           "treatment", "kol", "cohort_ab"})
-_CONTROL_PATTERN = re.compile(r"^(a|kontrol|control|eski|old|baseline|mevcut|base)$", re.IGNORECASE)
-_SUCCESS_VALUES = ("Evet", "evet", "EVET", "True", "true", "1", "yes", "Yes", "Var", "var", "Başarılı")
-_METRIC_TOKENS = frozenset({"dönüşüm", "donusum", "conversion", "converted", "eklendi", "satın", "satin",
-                            "purchase", "tıklama", "tiklama", "click", "kayıt", "signup", "abone"})
-_UNIT_TOKENS = frozenset({"müşteri", "musteri", "customer", "client", "kullanıcı", "kullanici", "user", "üye", "uye",
-                          "visitor", "ziyaretçi", "oturum", "session"})
+_GROUP_TOKENS = vocabulary("deney", "grup", "grubu", "variant", "varyant", "experiment", "test", "ab", "arm",
+                           "treatment", "kol")
+_CONTROL_PATTERN = re.compile(r"^(a|0|false|kontrol|control|eski|old|baseline|mevcut|base)$", re.IGNORECASE)
+_METRIC_TOKENS = vocabulary("dönüşüm", "conversion", "converted", "eklendi", "satın", "purchase", "purchased",
+                            "tıklama", "click", "clicked", "kayıt", "signup", "abone")
+_UNIT_TOKENS = vocabulary("müşteri", "customer", "client", "kullanıcı", "user", "üye", "visitor", "ziyaretçi",
+                          "oturum", "session")
 METHOD_NOTE = (
     "Oran metriğinde satır düzeyinde iki oranlı z-testi, ortalama metriğinde ya da birim düzeyinde Welch t-testi "
     "kullanılır; satır düzeyi oranda bir grupta başarı ya da başarısızlık sayısı 5'ten azsa Fisher kesin testi ve "
@@ -132,7 +134,7 @@ class ExperimentResult:
 
 
 def _pct(value: float, digits: int = 1) -> str:
-    return f"%{value * 100:.{digits}f}".replace(".", ",")
+    return percent_tr(value, digits)
 
 
 def _num(value: float) -> str:
@@ -144,33 +146,38 @@ def _p(value: float) -> str:
     return "< 0,001" if value < 0.001 else f"{value:.3f}".replace(".", ",")
 
 
+def is_label_column(series: pd.Series) -> bool:
+    """Grup ya da sonuç etiketi taşıyabilen sütun: metin, tam sayı (0/1) veya mantıksal değer."""
+    return is_key_like(series) or pd.api.types.is_bool_dtype(series)
+
+
 def detect_experiment(frame: pd.DataFrame) -> ExperimentSpec | None:
     """Grup, metrik ve birim sütunlarını ad ve içerikten önerir; bulunamazsa None (arayüz elle seçtirir)."""
     groups = [
         str(column) for column in frame.columns
-        if is_text_series(frame[column]) and 2 <= frame[column].nunique() <= 5
-        and set(name_tokens(column)) & _GROUP_TOKENS
+        if is_label_column(frame[column]) and has_token(column, _GROUP_TOKENS)
+        and 2 <= frame[column].nunique() <= (5 if is_text_series(frame[column]) else 2)
     ]
     if not groups:
         return None
     group = groups[0]
-    labels = sorted(frame[group].dropna().astype(str).unique())
+    labels = sorted(value_text(frame[group]).dropna().unique())
     control = next((label for label in labels if _CONTROL_PATTERN.match(label)), labels[0])
     treatment = next(label for label in labels if label != control)
     binary = [
         str(column) for column in frame.columns
-        if str(column) != group and is_text_series(frame[column]) and frame[column].nunique() == 2
+        if str(column) != group and is_label_column(frame[column]) and frame[column].nunique() == 2
         and not is_identifier_name(column)
     ]
-    binary.sort(key=lambda column: not set(name_tokens(column)) & _METRIC_TOKENS)
+    binary.sort(key=lambda column: not has_token(column, _METRIC_TOKENS))
     metric = next((column for column in binary
-                   if set(frame[column].dropna().astype(str)) & set(_SUCCESS_VALUES)), None)
+                   if set(value_text(frame[column]).dropna()) & set(POSITIVE_VALUES)), None)
     if metric is None:
         return None
-    success = next(value for value in _SUCCESS_VALUES if value in set(frame[metric].dropna().astype(str)))
+    success = next(value for value in POSITIVE_VALUES if value in set(value_text(frame[metric]).dropna()))
     unit = next((
         str(column) for column in frame.columns
-        if is_text_series(frame[column]) and is_identifier_name(column) and set(name_tokens(column)) & _UNIT_TOKENS
+        if is_key_like(frame[column]) and is_identifier_name(column) and has_token(column, _UNIT_TOKENS)
         and frame[column].nunique() < frame[column].notna().sum()
     ), None)
     return ExperimentSpec(group_column=group, control=control, treatment=treatment, metric_column=metric,
@@ -180,7 +187,7 @@ def detect_experiment(frame: pd.DataFrame) -> ExperimentSpec | None:
 def _values(frame: pd.DataFrame, spec: ExperimentSpec) -> pd.Series:
     column = frame[spec.metric_column]
     if spec.metric_kind == "oran":
-        return (column.astype(str) == spec.success_value).astype(float).where(column.notna())
+        return (value_text(column) == spec.success_value).astype(float).where(column.notna())
     if not pd.api.types.is_numeric_dtype(column) or pd.api.types.is_bool_dtype(column):
         raise ValueError(f"“{spec.metric_column}” sayısal değil; ortalama testi yapılamaz.")
     return column.astype(float)
@@ -204,7 +211,9 @@ def _figure(report: ExperimentReport) -> go.Figure:
                  "array": [(group.ci_high - group.mean) * scale for group in groups],
                  "arrayminus": [(group.mean - group.ci_low) * scale for group in groups]},
         marker_color=["#5b6778", "#1d5fd1"],
-        text=[_pct(group.mean) if scale == 100 else _num(group.mean) for group in groups], textposition="outside",
+        text=[_pct(group.mean) if scale == 100 else _num(group.mean) for group in groups],
+        # Değer çubuğun içinde ve tabanda durur: dışarıda hata çubuğunun üstüne biniyordu.
+        textposition="inside", insidetextanchor="start", textfont={"size": 16, "color": "white"},
     ))
     figure.update_layout(
         title=f"{report.metric_label} ({_pct(1 - report.spec.alpha, 0)} güven aralığıyla)", separators=",.",
@@ -218,10 +227,10 @@ class ExperimentAnalyzer:
         for column in (spec.group_column, spec.metric_column, spec.unit_column):
             if column is not None and column not in frame.columns:
                 raise ValueError(f"“{column}” sütunu veride yok.")
-        groups = frame[spec.group_column].astype(str).where(frame[spec.group_column].notna())
+        groups = value_text(frame[spec.group_column])
         data = pd.DataFrame({"group": groups, "value": _values(frame, spec)})
         if spec.unit_column:
-            data["unit"] = frame[spec.unit_column].astype(str).where(frame[spec.unit_column].notna())
+            data["unit"] = value_text(frame[spec.unit_column])
         data = data[data["group"].isin([spec.control, spec.treatment])]
         notes: list[str] = []
         excluded_units = 0

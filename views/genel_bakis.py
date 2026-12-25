@@ -6,7 +6,7 @@ import pandas as pd
 import streamlit as st
 
 from core.chat import DataChatEngine
-from core.formatting import decimal_tr, display_frame, integer_tr
+from core.formatting import decimal_tr, display_table, escape_markdown, integer_tr
 from core.ingestion import frame_signature, list_local_csv_files
 from core.relations import apply_plan, default_base, prune_plan, relation_figure, suggest_plan
 from views.common import (
@@ -36,7 +36,7 @@ def _multi_table_section() -> None:
             return
         st.plotly_chart(relation_figure(table_infos, relations), width="stretch")
         st.dataframe(
-            display_frame(pd.DataFrame([
+            display_table(pd.DataFrame([
                 {"Tür": item.kind, "Çok taraf": f"{item.left_table}.{item.left_column}",
                  "Bir taraf": f"{item.right_table}.{item.right_column}",
                  "Kapsama": item.containment, "Ortak değer": item.shared_values,
@@ -70,13 +70,13 @@ def _multi_table_section() -> None:
         }
         valid_plan, dropped_steps = prune_plan(join_plan, approved_tables)
         for reason in dropped_steps:
-            st.caption(reason)
+            st.caption(escape_markdown(reason))
         if st.button("Birleştir ve analiz et", key="join_button", disabled=not valid_plan.steps):
             try:
                 with st.spinner("Tablolar birleştiriliyor..."):
                     joined = apply_plan(tables, valid_plan)
             except ValueError as exc:
-                st.error(f"Birleştirme yapılamadı: {exc}")
+                st.error(f"Birleştirme yapılamadı: {escape_markdown(exc)}")
             else:
                 # İmza birleşik verinin içeriğinden: plan veya kaynak dosyalar değişirse önbellek yenilenir.
                 set_dataset(joined.frame, f"join:{frame_signature(joined.frame)}", f"birlesik_{join_base}.csv")
@@ -85,7 +85,7 @@ def _multi_table_section() -> None:
     if joined_active() and st.session_state.get("join_logs"):
         with st.expander("Birleştirme kaydı"):
             st.dataframe(
-                display_frame(pd.DataFrame([
+                display_table(pd.DataFrame([
                     {"Tablo": log.table, "Tür": log.mode, "Anahtar": log.key, "Satır (önce)": log.rows_before,
                      "Satır (sonra)": log.rows_after, "Eşleşme oranı": log.match_rate, "Not": log.note}
                     for log in st.session_state.join_logs
@@ -117,8 +117,15 @@ metrics[1].metric(
     else f"%{decimal_tr(rule_report.compliance_score)}",
     help="Hiçbir kuralı ihlal etmeyen kayıtların oranı (Kalite sayfasındaki kurallar).",
 )
-metrics[2].metric("Satır Değişimi", f"{before.satır_sayısı} → {after.satır_sayısı}")
-metrics[3].metric("Sütun Değişimi", f"{before.sütun_sayısı} → {after.sütun_sayısı}")
+# "7.057 → 7.045" dar sütunda "7.…" diye kesiliyordu: değer son durum, fark altında.
+for slot, label, old, new in (
+    (metrics[2], "Satır", before.satır_sayısı, after.satır_sayısı),
+    (metrics[3], "Sütun", before.sütun_sayısı, after.sütun_sayısı),
+):
+    slot.metric(
+        label, integer_tr(new), delta=None if new == old else integer_tr(new - old), delta_color="off",
+        help=f"Temizlikten önce {integer_tr(old)}, sonra {integer_tr(new)}.",
+    )
 metrics[4].metric("Otomatik İşlem", len(result.audit_logs))
 
 st.write("**Başlangıçta tespit edilen veri sorunları**")
@@ -126,7 +133,7 @@ issues = before.sorunlar if before.sorunlar != ["Belirgin bir kalite sorunu tesp
     "Belirgin bir başlangıç kalite sorunu tespit edilmedi; standart güvenlik kontrolleri uygulandı."
 ]
 for issue in issues:
-    st.write(f"• {issue}")
+    st.write(f"• {escape_markdown(issue)}")
 finding_count = (
     len(after.domain_findings) + len(after.category_variants) + len(result.outliers) + len(result.rejected_actions)
 )
@@ -144,8 +151,12 @@ if result.charts:
             with column:
                 st.subheader(chart.title)
                 st.plotly_chart(chart.figure, width="stretch")
-                st.caption(f"**Neden seçildi:** {chart.reason}")
-                st.write(f"**Bulgu:** {chart.insight}")
+                st.caption(
+                    f"**Neden seçildi:** {chart.reason}"
+                    + (f" Grafik {integer_tr(chart.sample_size)} satırlık rastgele örneklemle çizildi."
+                       if chart.sample_size else "")
+                )
+                st.write(f"**Bulgu:** {escape_markdown(chart.insight)}")
 else:
     st.info("Bu veri yapısı için güvenilir ve anlamlı otomatik grafik üretilemedi.")
 
@@ -156,24 +167,24 @@ question = st.text_input(
     key="autopilot_chat_question",
 )
 st.caption(
-    "Koşul ve zaman kırılımı da sorulabilir: “İstanbul için ortalama harcama”, "
-    "“2018'de aylık sipariş sayısı”, “yaşı 40'tan büyük müşterilerin şehirlere göre harcaması”."
+    "Koşul ve zaman kırılımı da sorulabilir: “İstanbul için ortalama tutar”, "
+    "“2025'te aylık sipariş sayısı”, “iade oranı kanala göre nasıl”, “en çok sipariş veren 5 şehir”."
 )
 if st.button("Soruyu Analiz Et", key="autopilot_chat_button"):
     try:
         chat_engine = DataChatEngine(st.session_state.get("api_key", ""))
         chat_result, summary, figure, query = chat_engine.answer(cleaned, question, result.metadata)
-        st.write(f"**{summary}**")
+        st.write(f"**{escape_markdown(summary)}**")
         st.caption(f"Yapılandırılmış işlem: `{query.operation}` · Sorgu planı: {chat_engine.origin.source}")
         if chat_engine.origin.error:
-            st.warning(chat_engine.origin.reason)
+            st.warning(escape_markdown(chat_engine.origin.reason))
         st.plotly_chart(figure, width="stretch")
-        st.dataframe(display_frame(chat_result), width="stretch")
+        st.dataframe(display_table(chat_result), width="stretch")
         query_code = chat_engine.explain(cleaned, query)
         st.markdown("**Bu cevap nasıl hesaplandı?**")
         st.caption(
             f"{integer_tr(query_code.rows_used)} kayıt kullanıldı"
-            + (f"; filtre: {'; '.join(query_code.filters)}." if query_code.filters else ".")
+            + (f"; filtre: {escape_markdown('; '.join(query_code.filters))}." if query_code.filters else ".")
             + " Kod yalnızca gösterim içindir: uygulama bu metinleri çalıştırmaz, aynı hesabı "
             "doğrulanmış işlemlerle yapar."
         )
@@ -181,7 +192,7 @@ if st.button("Soruyu Analiz Et", key="autopilot_chat_button"):
         pandas_tab.code(query_code.pandas, language="python")
         sql_tab.code(query_code.sql, language="sql")
     except (ValueError, TypeError) as exc:
-        st.error(str(exc))
+        st.error(escape_markdown(exc))
 
 with st.expander("Temizlenmiş veri önizlemesini göster"):
-    st.dataframe(display_frame(cleaned.head(100)), width="stretch")
+    st.dataframe(display_table(cleaned.head(100)), width="stretch")

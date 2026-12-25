@@ -102,3 +102,11 @@ def test_errors(regression) -> None:
         ModelExplainer().what_if(regression, {"yok": 1})
     with pytest.raises(ValueError, match="eğitilmiş model"):
         ModelExplainer().explain(replace(regression, model=None))
+
+
+def test_leakage_suspicion_does_not_spread_to_similar_names() -> None:
+    """Regresyon: "teslim" şüphesi "teslim_adresi" gibi yalnızca adı benzeyen sütunları da işaretliyordu."""
+    from core.explain import _is_suspect
+
+    assert _is_suspect("teslim", ["teslim"]) and _is_suspect("teslim (ay)", ["teslim"])
+    assert _is_suspect("teslim − sipariş (gün)", ["teslim"]) and not _is_suspect("teslim_adresi", ["teslim"])

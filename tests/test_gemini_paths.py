@@ -9,8 +9,9 @@ import pandas as pd
 import pytest
 
 from core.autopilot import AutopilotEngine
-from core.chat import DataChatEngine
-from core.planner import AnalysisPlan, GeminiPlanner
+from core.chat import DataChatEngine, StructuredDataQuery
+from core.planner import GEMINI_MODEL, AnalysisPlan, GeminiPlanner
+from core.rules import GeminiRuleAdvisor, RuleSuggestions
 
 PLAN_JSON = json.dumps({
     "domain": "Müşteri", "problem_type": "Regresyon",
@@ -95,3 +96,19 @@ def test_chat_uses_gemini_query_and_reports_failures(fake_sdk, dirty_result) -> 
     _, _, _, query = engine.answer(frame, "şehirlere göre ortalama harcama")
     assert engine.origin.error and "geçersiz sütun" in engine.origin.reason
     assert query.group_col == "Şehir"  # yerel ayrıştırıcı devraldı
+
+
+def test_every_gemini_path_uses_the_current_model() -> None:
+    """Regresyon: 1 Aralık 2026'da kapatılan `gemini-2.5-flash` üç ayrı yerde varsayılan olarak yazılıydı."""
+    models = {GeminiPlanner("x").model, DataChatEngine("x").model, GeminiRuleAdvisor("x").model}
+    assert models == {GEMINI_MODEL} and GEMINI_MODEL != "gemini-2.5-flash"
+
+
+@pytest.mark.parametrize("schema", [AnalysisPlan, StructuredDataQuery, RuleSuggestions])
+def test_schemas_are_accepted_by_the_sdk(schema) -> None:
+    """Şemalar, isteği kuran SDK dönüşümünden geçebilmeli (ağ erişimi olmadan)."""
+    from google import genai
+    from google.genai import _transformers
+
+    converted = _transformers.t_schema(genai.Client(api_key="sahte")._api_client, schema)
+    assert set(converted.properties) == set(schema.model_fields)

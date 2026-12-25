@@ -78,3 +78,25 @@ def test_high_cardinality_text_is_shape_masked(orders: pd.DataFrame) -> None:
 def test_pii_in_column_name_is_masked() -> None:
     card = MetadataGenerator().generate(pd.DataFrame({"ali@example.com notu": [1, 2, 3]}))
     assert "ali@example.com" not in card.model_dump_json()
+
+
+def _names(column: str, values: list[str]) -> list[str]:
+    card = MetadataGenerator().generate(pd.DataFrame({column: values * 10}))
+    return card.columns[0].sample_values
+
+
+@pytest.mark.parametrize("column", ["Müşteri", "HASTA", "Satış Temsilcisi", "customer"])
+def test_person_names_are_hidden_without_a_name_word_in_the_header(column: str) -> None:
+    """Regresyon: "Müşteri" ya da "Hasta" adlı sütundaki gerçek adlar LLM'e gidiyordu."""
+    assert set(_names(column, ["Ayşe Yılmaz", "Mehmet Kaya", "Zeynep Şahin"])) == {"[PII_MASKED]"}
+
+
+def test_person_related_categories_stay_visible() -> None:
+    assert _names("Müşteri Segmenti", ["Altın", "Gümüş", "Bronz"])[0] == "Altın"
+    assert _names("repeat_customer", ["yes", "no", "yes"])[0] == "yes"
+
+
+def test_contact_content_is_sensitive_under_a_neutral_name() -> None:
+    frame = pd.DataFrame({"iletişim": ["ayse@ornek.com", "0532 111 22 33"] * 5, "not": ["iyi", "kötü"] * 5})
+    assert MetadataGenerator.is_sensitive_column(frame["iletişim"], "iletişim")
+    assert not MetadataGenerator.is_sensitive_column(frame["not"], "not")

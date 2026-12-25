@@ -163,3 +163,23 @@ def test_aggregate_without_grouping_cue_is_overall(customers: pd.DataFrame) -> N
     table, _, query, code = _ask(customers, "ortalama harcama nedir?")
     assert query.group_col is None and table["Değer"].iloc[0] == pytest.approx(customers["Harcama"].mean())
     assert code.sql == 'SELECT AVG("Harcama") AS deger\nFROM veri;'
+
+
+@pytest.mark.parametrize(("question", "group"), [("Sayı değerlerinin dağılımı", "Sayı"), ("Değer bazında ortalama tutar", "Değer")])
+def test_result_columns_do_not_clash_with_the_data(question: str, group: str) -> None:
+    """Regresyon: gruplanan sütunun adı "Sayı" ya da "Değer" ise sonuç tablosu kurulamıyordu."""
+    frame = pd.DataFrame({"Sayı": ["bir", "iki", "iki"] * 10, "Değer": ["az", "çok", "az"] * 10, "tutar": range(30)})
+    operation = "value_counts" if group == "Sayı" else "groupby_agg"
+    query = StructuredDataQuery(operation=operation, explanation=question, group_col=group,
+                                target_col=None if group == "Sayı" else "tutar", agg_func="mean")
+    table, _, _ = DataChatEngine("")._execute(frame, query)
+    assert list(table.columns)[0] == group and len(set(table.columns)) == 2
+
+
+def test_describe_table_has_turkish_headers() -> None:
+    frame = pd.DataFrame({"tutar": [1.0, 2.0, 3.0], "şehir": ["a", "a", "b"]})
+    query = StructuredDataQuery(operation="describe", explanation="Özet")
+    table, _, _ = DataChatEngine("")._execute(frame, query)
+    assert table["Sütun"].tolist() == ["tutar", "şehir"]
+    assert {"Dolu kayıt", "Ortalama", "En sık değer", "Medyan"} <= set(table.columns)
+    assert not {"count", "mean", "top", "50%"} & set(table.columns)
