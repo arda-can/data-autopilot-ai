@@ -12,7 +12,7 @@ import pandas as pd
 import plotly.express as px
 from pydantic import BaseModel
 
-from core.chat_parser import AGG_TR, QueryFilter, QuestionParser, StructuredDataQuery
+from core.chat_parser import AGG_TR, QueryFilter, QuestionParser, StructuredDataQuery, names_a_person
 from core.columns import is_text_series, parse_numeric_text
 from core.formatting import decimal_tr, integer_tr, localize_figure
 from core.metadata import DatasetMetadataCard, MetadataGenerator
@@ -83,6 +83,11 @@ class DataChatEngine:
         if not self.api_key:
             self.origin = PlanOrigin(source="yerel kurallar", reason="Gemini API anahtarı girilmedi.")
             return self._fallback(question, frame)
+        if names_a_person(frame, question):
+            self.origin = PlanOrigin(
+                source="yerel kurallar", reason="Soruda bir kişiye ait bilgi geçtiği için soru Gemini'ye gönderilmedi.",
+            )
+            return self._fallback(question, frame)
         try:
             query = self._validate_columns(
                 request_structured(self.api_key, self.model, self._build_prompt(question, card), StructuredDataQuery),
@@ -104,7 +109,7 @@ class DataChatEngine:
             "Türkçe kullanıcı sorusunu yalnızca aşağıdaki KVKK/PII maskeli "
             "metadata ile analiz et. Ham veri isteme veya üretme. Sadece "
             "doğrulanmış StructuredDataQuery JSON'u döndür. Koşullar `filters` içinde "
-            "(tarihler YYYY-MM-DD; hariç tutma `!=`), zaman kırılımı `time_trend` + `time_col` + `time_grain` ile "
+            "(tarihler YYYY-MM-DD; hariç tutma `!=`; boş/dolu `is_null`/`not_null`), zaman kırılımı `time_trend` + `time_col` + `time_grain` ile "
             "verilir. Oran için agg_func `share` + `share_value`, farklı değer sayısı için `nunique`, en düşükten "
             "sıralama için `ascending` kullan. Soru bu verilerle yanıtlanamıyorsa sütun uydurma.\n"
             f"Kullanıcı sorusu: {MetadataGenerator.mask_pii(question)}\n"
@@ -130,6 +135,10 @@ class DataChatEngine:
             query.time_col is None or not pd.api.types.is_datetime64_any_dtype(frame[query.time_col])
         ):
             raise ValueError("Zaman kırılımı için geçerli bir tarih sütunu gerekir.")
+        if query.group_col is not None and MetadataGenerator.is_contact_column(frame[query.group_col], query.group_col):
+            raise ValueError(
+                f"“{query.group_col}” kişisel veri içerdiği için değerleri listelenmez; müşteri numarasına göre sorabilirsiniz."
+            )
         return query
 
     # --- Filtreler ---------------------------------------------------------------------------
@@ -157,6 +166,10 @@ class DataChatEngine:
         descriptions: list[str] = []
         for item in query.filters:
             series = frame[item.column]
+            if item.operator in ("is_null", "not_null"):
+                mask &= series.isna() if item.operator == "is_null" else series.notna()
+                descriptions.append(f"{item.column} {'boş' if item.operator == 'is_null' else 'dolu'}")
+                continue
             if item.operator == "in":
                 if not item.values:
                     raise ValueError(f"“{item.column}” için liste filtresi boş.")
@@ -243,7 +256,8 @@ class DataChatEngine:
             result = frame.select_dtypes(include="number").corr().round(3)
             return result, query.explanation, px.imshow(result, text_auto=True, color_continuous_scale="RdBu_r")
         if query.operation == "describe":
-            result = frame.describe(include="all").transpose().rename(columns=_DESCRIBE_TR)
+            described = frame if target is None else frame[[target]]
+            result = described.describe(include="all").transpose().rename(columns=_DESCRIBE_TR)
             result.insert(0, "Sütun", result.index)
             result = result.reset_index(drop=True)
             return result, query.explanation, px.bar(result, x="Sütun", y="Dolu kayıt", title="Sütun istatistikleri")
@@ -342,7 +356,11 @@ class DataChatEngine:
 
         py_conditions, sql_conditions = [], []
         for item in query.filters:
-            if item.operator == "in":
+            if item.operator in ("is_null", "not_null"):
+                empty = item.operator == "is_null"
+                py_conditions.append(f"df[{item.column!r}].{'isna' if empty else 'notna'}()")
+                sql_conditions.append(f"{sql_name(item.column)} IS {'NULL' if empty else 'NOT NULL'}")
+            elif item.operator == "in":
                 py_conditions.append(f"df[{item.column!r}].isin([{', '.join(py_value(item.column, v) for v in item.values)}])")
                 sql_conditions.append(f"{sql_name(item.column)} IN ({', '.join(sql_value(item.column, v) for v in item.values)})")
             else:
@@ -425,6 +443,6 @@ class DataChatEngine:
             sql = ("-- Her sayısal sütun çifti için CORR(a, b)\n"
                    f"SELECT {', '.join(pairs) or 'NULL'}\nFROM veri{where};")
         else:
-            lines.append("sonuc = df.describe(include='all')")
+            lines.append(f"sonuc = df{'' if target is None else f'[[{target!r}]]'}.describe(include='all')")
             sql = f"-- Sütun başına COUNT, AVG, MIN, MAX\nSELECT COUNT(*) AS kayit_sayisi\nFROM veri{where};"
         return QueryCode(filters=descriptions, rows_used=len(filtered), pandas="\n".join(lines), sql=sql)

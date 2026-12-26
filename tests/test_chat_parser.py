@@ -168,6 +168,194 @@ def test_measure_distribution_is_a_histogram(orders: pd.DataFrame) -> None:
     assert (query.operation, query.target_col) == ("histogram", "tutar")
 
 
+# --- İkinci inceleme turu: bu soruların hepsi yanlış ama inandırıcı bir sayı veriyordu ---------------
+
+@pytest.fixture(scope="module")
+def sales() -> pd.DataFrame:
+    """Boş puanlı, indirimli, deney gruplu ve adaş müşterili sipariş tablosu."""
+    rng = np.random.default_rng(11)
+    rows = 800
+    customer = rng.integers(0, 120, rows)
+    score = rng.integers(1, 6, rows).astype(float)
+    score[rng.random(rows) < 0.25] = np.nan
+    return pd.DataFrame({
+        "sipariş_no": [f"SP-{index:05d}" for index in range(rows)],
+        "müşteri_no": [f"MUS-{number:04d}" for number in customer],
+        "müşteri_adı": [f"{'Ayşe' if number % 2 else 'Mehmet'} {'Yılmaz Kaya Demir Çelik'.split()[number % 4]}" + chr(97 + number % 26) * 2
+                        for number in customer],
+        "eposta": [f"kisi{number}@ornek.com" for number in customer],
+        "sipariş_tarihi": pd.Timestamp("2024-01-01") + pd.to_timedelta(rng.integers(0, 730, rows), unit="D"),
+        "şehir": rng.choice(["İstanbul", "Ankara", "İzmir"], rows, p=[0.5, 0.3, 0.2]),
+        "kanal": rng.choice(["Mobil Uygulama", "Web", "Mağaza"], rows),
+        "ödeme_tipi": rng.choice(["Kredi Kartı", "Havale/EFT"], rows),
+        "kategori": rng.choice(["Kitap", "Elektronik", "Giyim"], rows),
+        "sipariş_durumu": rng.choice(["Teslim edildi", "İptal", "Kargoda"], rows, p=[0.8, 0.1, 0.1]),
+        "adet": rng.integers(1, 7, rows),
+        "birim_fiyat": np.round(rng.gamma(2.0, 200, rows), 2),
+        "indirim_oranı": rng.choice([0.0, 0.05, 0.15, 0.3], rows, p=[0.5, 0.2, 0.2, 0.1]),
+        "tutar": np.round(rng.gamma(2.0, 600, rows), 2),
+        "değerlendirme_puanı": score,
+        "iade_edildi": rng.choice(["Evet", "Hayır"], rows, p=[0.15, 0.85]),
+        "deney_grubu": rng.choice(["A", "B"], rows),
+    })
+
+
+@pytest.mark.parametrize(("question", "keep"), [
+    # Olumsuz çekim: önceden tam tersini, iptal edilenleri hesaplıyordu.
+    ("iptal edilmeyen siparişlerin ortalama tutarı", lambda f: f["sipariş_durumu"] != "İptal"),
+    ("teslim edilmeyen siparişlerin ortalama tutarı", lambda f: f["sipariş_durumu"] != "Teslim edildi"),
+    ("teslim edilen siparişlerin ortalama tutarı", lambda f: f["sipariş_durumu"] == "Teslim edildi"),
+    ("iade olmayan siparişlerin ortalama tutarı", lambda f: f["iade_edildi"] == "Hayır"),
+    # Boş ve dolu alanlar
+    ("puanı olmayan siparişlerin ortalama tutarı", lambda f: f["değerlendirme_puanı"].isna()),
+    ("değerlendirme puanı boş olan siparişlerin ortalama tutarı", lambda f: f["değerlendirme_puanı"].isna()),
+    ("puanı dolu siparişlerin ortalama tutarı", lambda f: f["değerlendirme_puanı"].notna()),
+    ("puansız siparişlerin ortalama tutarı", lambda f: f["değerlendirme_puanı"].isna()),
+    ("indirimsiz siparişlerin ortalama tutarı", lambda f: f["indirim_oranı"] == 0),
+    ("indirimli siparişlerin ortalama tutarı", lambda f: f["indirim_oranı"] > 0),
+    # Sayılar
+    ("yüzde 10'dan fazla indirimli siparişlerin ortalama tutarı", lambda f: f["indirim_oranı"] > 0.1),
+    ("%10'dan fazla indirimli siparişlerin ortalama tutarı", lambda f: f["indirim_oranı"] > 0.1),
+    ("puanı 5 olan siparişlerin ortalama tutarı", lambda f: f["değerlendirme_puanı"] == 5),
+    ("3 adetli siparişlerin ortalama tutarı", lambda f: f["adet"] == 3),
+    ("500 TL'den ucuz siparişlerin ortalama tutarı", lambda f: f["tutar"] < 500),
+    # Çeyrek ve yarıyıl: önceden bütün yıl hesaplanıyordu.
+    ("2025 ikinci çeyrekte ortalama tutar", lambda f: f["sipariş_tarihi"].between("2025-04-01", "2025-06-30")),
+    ("2025'in 2. çeyreğinde ortalama tutar", lambda f: f["sipariş_tarihi"].between("2025-04-01", "2025-06-30")),
+    ("2025 Q2 ortalama tutar", lambda f: f["sipariş_tarihi"].between("2025-04-01", "2025-06-30")),
+    ("Q4 2024 ortalama tutar", lambda f: f["sipariş_tarihi"].between("2024-10-01", "2024-12-31")),
+    ("2024 son çeyrekte ortalama tutar", lambda f: f["sipariş_tarihi"].between("2024-10-01", "2024-12-31")),
+    ("2024 ilk yarısında ortalama tutar", lambda f: f["sipariş_tarihi"].between("2024-01-01", "2024-06-30")),
+    ("2025 yılı ikinci yarısında ortalama tutar", lambda f: f["sipariş_tarihi"] >= "2025-07-01"),
+    ("Mart ile Haziran 2025 arasında ortalama tutar", lambda f: f["sipariş_tarihi"].between("2025-03-01", "2025-06-30")),
+    ("2025 ikinci çeyrekten önce ortalama tutar", lambda f: f["sipariş_tarihi"] < "2025-04-01"),
+    # Tek bir değerin yazılışları
+    ("B grubunda ortalama tutar", lambda f: f["deney_grubu"] == "B"),
+    ("deney grubu A için ortalama tutar", lambda f: f["deney_grubu"] == "A"),
+    ("Kitap kategorisinde ortalama tutar", lambda f: f["kategori"] == "Kitap"),
+    ("havale ile ödenen siparişlerin ortalama tutarı", lambda f: f["ödeme_tipi"] == "Havale/EFT"),
+    ("MUS-0042 numaralı müşterinin ortalama tutarı", lambda f: f["müşteri_no"] == "MUS-0042"),
+])
+def test_everyday_conditions_select_the_right_rows(sales: pd.DataFrame, question: str, keep) -> None:
+    assert _value(sales, question) == pytest.approx(sales.loc[keep(sales), "tutar"].mean())
+
+
+@pytest.mark.parametrize(("question", "word"), [
+    ("İzmit'te kaç sipariş var?", "İzmit"), ("Eskişehir'in toplam cirosu ne kadar?", "Eskişehir"),
+    ("Trendyol kanalında kaç sipariş var?", "Trendyol"),  # "trend" sanılıp aylık seri çiziliyordu
+    ("ayakkabı kategorisinde ortalama tutar", "ayakkabı"), ("premium müşterilerin ortalama harcaması", "premium"),
+    ("hafta sonu verilen sipariş sayısı", "hafta sonu"), ("geç teslim edilen siparişler kaç tane?", "geç"),
+    ("iki veya daha fazla adet alan sipariş sayısı", "Sayıları rakamla yazın"),
+    ("en az 2 sipariş veren müşteriler", "desteklenmiyor"), ("birden fazla sipariş veren müşteri sayısı", "birden fazla"),
+    ("son 5 sipariş", "son"), ("harcamayan müşteri sayısı", "harcamayan"),
+    ("şehirlere göre ortalama ağırlık", "ağırlık"), ("puanı 4 ve üzeri olan siparişlerin oranı", "hesaplanamadı"),
+    ("Ankara'ya göre toplam ciro", "kırılımı anlaşılamadı"), ("şehirlere ve kanala göre toplam ciro", "ikiye bölün"),
+    ("şehirlere göre aylık ciro", "birlikte gösterilemiyor"), ("teslimat ortalama kaç gün", "kaç gün"),
+    ("2024'e göre 2025'te ciro ne kadar arttı?", "Neden Değişti"), ("günlük ortalama sipariş sayısı", "tek adımda"),
+])
+def test_unknown_words_stop_the_calculation(sales: pd.DataFrame, question: str, word: str) -> None:
+    with pytest.raises(ValueError, match=re.escape(word)):
+        _ask(sales, question)
+
+
+def test_misspelled_value_is_suggested(sales: pd.DataFrame) -> None:
+    with pytest.raises(ValueError, match="Şunu mu demek istediniz: “İstanbul”"):
+        _ask(sales, "Istnbul'da ortalama tutar")
+
+
+@pytest.mark.parametrize("question", [
+    "Şehirlere göre toplam tutar", "İstanbul hariç ortalama tutar", "2025'te aylık sipariş sayısı", "en çok harcayan 5 müşteri",
+    "puansız siparişlerin sayısı", "iade oranı", "Kaç müşteri var?", "tutar dağılımı", "en yüksek 5 tutar",
+])
+@pytest.mark.parametrize("position", ["baş", "son"])
+def test_one_meaningless_word_is_enough_to_refuse(sales: pd.DataFrame, question: str, position: str) -> None:
+    """Genel güvence: cevap verilen her soruda, karşılığı olmayan tek bir kelime hesabı durdurur."""
+    _ask(sales, question)
+    with pytest.raises(ValueError):
+        _ask(sales, f"zımbırtılı {question}" if position == "baş" else f"{question} zımbırtılı")
+
+
+@pytest.mark.parametrize("question", [
+    "hangi müşteri en çok harcamış", "en iyi müşteri kim?", "en büyük 5 müşteri", "en çok kazandıran müşteri kim",
+])
+def test_best_customer_is_ranked_by_spending(sales: pd.DataFrame, question: str) -> None:
+    table, _, _ = _ask(sales, question)
+    assert table["müşteri_no"].iloc[0] == sales.groupby("müşteri_no")["tutar"].sum().idxmax()
+
+
+def test_most_expensive_order_and_cheapest_category(sales: pd.DataFrame) -> None:
+    table, summary, _ = _ask(sales, "en pahalı 5 sipariş")
+    assert table["sipariş_no"].tolist() == sales.nlargest(5, "tutar")["sipariş_no"].tolist() and "“tutar” kullanıldı" in summary
+    table, _, _ = _ask(sales, "en ucuz kategori hangisi")
+    assert table["kategori"].iloc[0] == sales.groupby("kategori")["birim_fiyat"].mean().idxmin()
+
+
+def test_direction_comes_from_the_adjective_not_from_first(sales: pd.DataFrame) -> None:
+    table, _, _ = _ask(sales, "ilk 5 en düşük tutar")
+    assert table["tutar"].tolist() == sales["tutar"].nsmallest(5).tolist()
+
+
+def test_namesakes_are_reported(sales: pd.DataFrame) -> None:
+    name = sales.groupby("müşteri_adı")["müşteri_no"].nunique().idxmax()
+    rows = sales[sales["müşteri_adı"] == name]
+    table, summary, _ = _ask(sales, f"{name} kaç sipariş verdi?")
+    assert table["Değer"].iloc[0] == len(rows)
+    assert f"{rows['müşteri_no'].nunique()} farklı müşteri_no" in summary
+
+
+@pytest.mark.parametrize(("question", "leaves"), [
+    ("{ad} kaç sipariş verdi?", False), ("{ilk}'in toplam harcaması", False), ("MUS-0042 numaralı müşterinin harcaması", False),
+    ("{eposta} kaç sipariş verdi", False), ("Şehirlere göre ortalama tutar", True), ("En çok harcayan 5 müşteri", True),
+])
+def test_questions_about_a_person_are_not_sent_to_the_llm(
+    sales: pd.DataFrame, monkeypatch: pytest.MonkeyPatch, question: str, leaves: bool,
+) -> None:
+    """Regresyon: desen maskesi kişi adını tanımadığı için ad-soyad olduğu gibi Gemini'ye gidiyordu."""
+    sent: list[str] = []
+
+    def fake(api_key, model, prompt, schema):
+        sent.append(prompt)
+        return StructuredDataQuery(operation="groupby_agg", agg_func="count", explanation="x")
+
+    monkeypatch.setattr("core.chat.request_structured", fake)
+    name = sales["müşteri_adı"].iloc[0]
+    text = question.format(ad=name, ilk=name.split()[0], eposta=sales["eposta"].iloc[0])
+    engine = DataChatEngine("sahte-anahtar")
+    try:
+        engine.answer(sales, text)
+    except ValueError:
+        pass  # yerel ayrıştırıcı soruyu reddedebilir; burada yalnızca gönderim denetlenir
+    assert bool(sent) is leaves
+    assert leaves or "gönderilmedi" in engine.origin.reason
+
+
+def test_contact_details_are_not_listed(sales: pd.DataFrame) -> None:
+    for query in (
+        {"operation": "value_counts", "group_col": "eposta", "explanation": "x"},
+        {"operation": "groupby_agg", "group_col": "eposta", "target_col": "tutar", "explanation": "x"},
+    ):
+        with pytest.raises(ValueError, match="kişisel veri"):
+            DataChatEngine().apply_filters(sales, StructuredDataQuery(**query))
+    with pytest.raises(ValueError, match="kişisel veri"):
+        _ask(sales, "epostaya göre toplam tutar")
+
+
+def test_summary_of_one_column(sales: pd.DataFrame) -> None:
+    table, _, _ = _ask(sales, "tutar istatistikleri")
+    assert table["Sütun"].tolist() == ["tutar"] and table["Ortalama"].iloc[0] == pytest.approx(sales["tutar"].mean())
+
+
+@pytest.mark.parametrize("question", ["puanı olmayan sipariş sayısı", "puanı dolu siparişlerin toplam tutarı"])
+def test_empty_filters_are_the_same_in_sql_and_pandas(sales: pd.DataFrame, question: str) -> None:
+    engine = DataChatEngine()
+    table, _, _, query = engine.answer(sales, question)
+    code = engine.explain(sales, query)
+    rows = _sql_rows(sales.assign(sipariş_tarihi=sales["sipariş_tarihi"].astype(str)), code.sql)
+    scope = {"veri": sales, "pd": pd}
+    exec(code.pandas, scope)  # yalnızca testte: gösterilen kodun doğruluğu
+    assert rows[0][0] == pytest.approx(table["Değer"].iloc[0]) and scope["sonuc"] == pytest.approx(table["Değer"].iloc[0])
+
+
 # --- Anlaşılmayan soru yanlış cevap yerine açıklama alır --------------------------------------------
 
 @pytest.mark.parametrize(("question", "message"), [

@@ -91,7 +91,7 @@ class MetadataGenerator:
         values = [str(value) for value in series.dropna().drop_duplicates().head(_CONTENT_SAMPLE)]
         if not values:
             return False
-        if sum(PII_MASK in cls.mask_pii(value) for value in values) >= _CONTENT_SHARE * len(values):
+        if cls._mostly_pii(values):
             return True
         tokens = [fold(token) for token in name_tokens(name)]
         if not tokens or tokens[-1] not in _PERSON_NOUNS:
@@ -99,6 +99,20 @@ class MetadataGenerator:
         return len(tokens) == 1 or (
             sum(bool(_PERSON_NAME_VALUE.fullmatch(value.strip())) for value in values) >= _CONTENT_SHARE * len(values)
         )
+
+    @classmethod
+    def _mostly_pii(cls, values: list[str]) -> bool:
+        return sum(PII_MASK in cls.mask_pii(value) for value in values) >= _CONTENT_SHARE * len(values)
+
+    @classmethod
+    def is_contact_column(cls, series: pd.Series, name: object) -> bool:
+        """E-posta, telefon, kart gibi tek tek listelenmemesi gereken değerler. Müşteri/sipariş numarası ve
+        "kart tipi" gibi az değerli sütunlar bu kapsamda değildir."""
+        if is_identifier_name(name) or not is_text_series(series):
+            return False
+        distinct = series.dropna().drop_duplicates()
+        values = [str(value) for value in distinct.head(_CONTENT_SAMPLE)]
+        return bool(values) and (cls._mostly_pii(values) or (has_token(name, _SENSITIVE_TOKENS) and len(distinct) > 50))
 
     @staticmethod
     def _shape(value: Any) -> str:

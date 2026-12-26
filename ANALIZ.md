@@ -16,7 +16,7 @@ Bir CSV/Excel dosyası ya da `data/` klasöründeki birbirine bağlı tablolar v
 - Türkçe sorulara filtre ve tarih kırılımıyla cevap verir, her cevabın eşdeğer pandas ve SQL kodunu gösterir;
 - bunların tümünü HTML ve PDF yönetici raporuna koyar.
 
-**Test ve CI:** 542 test (pytest), bunların 15'i Streamlit AppTest ile uçtan uca arayüz testi (çoğu `tests/test_app_e2e.py`). GitHub Actions her push'ta Python 3.13 ile çalıştırır. Bağımlılık sürümleri `requirements.txt` içinde sabit.
+**Test ve CI:** 627 test (pytest), bunların 15'i Streamlit AppTest ile uçtan uca arayüz testi (çoğu `tests/test_app_e2e.py`). GitHub Actions `main`'e her push'ta ve her pull request'te Python 3.13 ile iki paralel grupta (arayüz, diğer) çalıştırır; PDF metin testi için `poppler-utils` kurulur. Bağımlılık sürümleri `requirements.txt` içinde sabit.
 
 ## 2. Güncel mimari
 
@@ -77,7 +77,7 @@ flowchart TD
 | Y2 — pandas 3 dtype, sürümsüz bağımlılıklar | ✅ | `is_text_series`; sürümler sabit |
 | Y3 — "id" alt dizesi | ✅ | `is_identifier_name`, kelime eşleşmesi |
 | Y4 — LLM planına korkuluk ve hata görünürlüğü | ◐ | JSON yolu düzeltildi, hatalar ve plan kaynağı görünür, veri koruma kontrolü var; Gemini gerçek anahtarla test edilmedi (sahte SDK testleri var) |
-| Y5 — test, git, README, CI | ✅ | 542 test, GitHub Actions |
+| Y5 — test, git, README, CI | ✅ | 627 test, GitHub Actions |
 | Y6 — yanıltıcı AutoML sonuçları | ✅ | Taban model, çapraz doğrulamayla seçim, ayrı test, zaman bölmesi, tahmin anı, sızıntı uyarısı |
 | O1 — alan kuralları | ✅ | `core/rules.py`: altı sınırlı kural türü, veriden öneri, Gemini önerisi (şema + veri doğrulaması), ihlal indirme |
 | O2 — audit örnekleri | ✅ | Değişen satırlardan, satır numaralarıyla |
@@ -104,6 +104,8 @@ flowchart TD
 - *Tanıma:* sayısal müşteri numarası, 0/1 deney grubu ve 0/1 hedef tanınmıyordu; mantıksal özellikler AutoML'i durduruyordu; büyük harfli Türkçe başlıklar ve "ürün_adı" yanlış sınıflanıyordu.
 - *Okuma:* `|` ayracı, UTF-16, çok sayfalı Excel ve sayı/tarih başlıklı Excel desteklendi.
 - *Sohbet:* çözümleyici yeniden yazıldı. Koşulu atlayıp yanlış sayı vermek yerine anlamadığını söyler; pay, farklı değer sayısı, "en az" ve göreli tarih soruları eklendi.
+- *Sohbet, ikinci tur (26 Aralık):* yeniden yazılan çözümleyici 130 yeni soruyla sınandı ve hâlâ sessizce yanlış cevap verdiği görüldü: veride olmayan "İzmit'te" bütün siparişleri sayıyor, "iptal edilmeyen" iptal edilenleri hesaplıyor, "Trendyol" kelimesi "trend" sanılıyordu. Artık soruda açıklanamayan her kelime hesabı durdurur ve kullanıcıya söylenir (yakın yazım önerisiyle). Boş/dolu alanlar, çeyrek ve yarıyıl, "indirimsiz", "yüzde 10'dan fazla", sipariş/müşteri numarası ve "B grubu" destekleniyor.
+- *Gizlilik, ikinci tur:* soruda geçen kişi adı desen maskesinden geçip Gemini'ye gidebiliyordu; verideki bir kişiyi anan sorular artık yalnızca yerelde cevaplanıyor. E-posta ve telefon değerleri sohbette gruplanıp listelenmiyor.
 - *Hesap ve sunum:* "kümülatif" müşteri değeri eğrisi ay ilerledikçe düşebiliyordu; grafik bulguları ölçüm içermeyen kalıp cümlelerdi; tablolarda sayılar metin gibi sıralanıyordu; adında `$` geçen sütunlar formüle dönüşüyordu; karşılaştırılamayan sütunun PSI değeri 0 görünüyordu.
 - *Gemini:* varsayılan model `gemini-2.5-flash` 1 Aralık 2026'da kapatıldı ([Google duyurusu](https://ai.google.dev/gemini-api/docs/deprecations)); yerine `gemini-3.5-flash-lite` kullanılıyor ve `AUTOPILOT_GEMINI_MODEL` ortam değişkeniyle değiştirilebiliyor.
 

@@ -6,14 +6,17 @@
   uzunluğu değiştirmediği için bulunan konumlar sorudaki konumlardır.
 - Sütun adları kelime kelime ve Türkçe ekleriyle eşleşir ("şehirlere", "tutarı"); alt dize aranmaz.
 - Her koşul (tarih, sayı, değer) soruda tükettiği yeri işaretler; hedef ve grup kalan metinde aranır.
-- Anlaşılamayan koşul sessizce atlanmaz: yanlış bir cevap yerine Türkçe `ValueError` verilir. Sorudan
-  çıkarılamayan ama makul bir seçim yapıldıysa seçim açıklamaya yazılır.
+- Anlaşılamayan koşul sessizce atlanmaz: plan kurulduktan sonra soruda açıklanamayan kelime kaldıysa
+  ("İzmit'te", "premium", "hafta sonu") yanlış bir cevap yerine o kelimeyi söyleyen Türkçe `ValueError` verilir
+  (`_check_every_word_is_used`). Makul bir seçim yapıldıysa seçim açıklamaya yazılır.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
+from difflib import get_close_matches
 from functools import lru_cache
 from typing import Literal
 
@@ -26,8 +29,9 @@ from core.columns import (
 )
 from core.customers import CUSTOMER_WORDS, ORDER_WORDS, amount_columns
 from core.formatting import integer_tr
+from core.metadata import MetadataGenerator
 
-Operator = Literal["==", "!=", ">", ">=", "<", "<=", "in"]
+Operator = Literal["==", "!=", ">", ">=", "<", "<=", "in", "is_null", "not_null"]
 TimeGrain = Literal["day", "week", "month", "year"]
 AggFunc = Literal["mean", "sum", "count", "min", "max", "median", "nunique", "share"]
 
@@ -39,7 +43,10 @@ _MAX_GROUP_VALUES = 50
 
 
 class QueryFilter(BaseModel):
-    """Tek bir filtre koşulu. Değerler metin olarak taşınır, sütun tipine göre çevrilir."""
+    """Tek bir filtre koşulu. Değerler metin olarak taşınır, sütun tipine göre çevrilir.
+
+    `is_null` / `not_null` (boş / dolu) değer almaz.
+    """
 
     column: str
     operator: Operator = "=="
@@ -90,7 +97,9 @@ def _word_pattern(token: str) -> str:
     if len(stem) < 3:
         stem = token
     ending = _SOFTENED.get(stem[-1])
-    return re.escape(stem[:-1]) + (ending or re.escape(stem[-1])) + _SUFFIX
+    body = re.escape(stem[:-1]) + (ending or re.escape(stem[-1]))
+    # Son ünlü her zaman ek değildir: "puan-ı" ama "kategori-ler-i-nde", "müşteri-ler-in".
+    return (body if stem == token else f"(?:{body}|{re.escape(token)})") + _SUFFIX
 
 
 def _column_tokens(name: str) -> list[str]:
@@ -122,6 +131,13 @@ _MONTHS = ("ocak", "subat", "mart", "nisan", "mayis", "haziran",
            "temmuz", "agustos", "eylul", "ekim", "kasim", "aralik")
 _MONTH = "|".join(_MONTHS)
 _YEAR = r"(?:19|20)\d{2}"
+_ORDINALS = {"ilk": 1, "birinci": 1, "ikinci": 2, "ucuncu": 3, "dorduncu": 4}
+# "2025 ikinci çeyrek", "2025'in 2. çeyreği", "2025 Q2", "Q2 2025", "2024 ilk yarısı"
+_PART_PATTERN = re.compile(
+    rf"\b(?P<y1>{_YEAR})(?:\s*['’]?\s*[iu]n)?(?:\s+yil(?:i|inin))?[\s/-]+(?:q(?P<q1>[1-4])\b|"
+    rf"(?:(?P<n1>[1-4])\s*\.?|(?P<w1>{'|'.join(_ORDINALS)}|son))\s*(?P<p1>ceyre[kg]|yari)(?:[iu]|s[iu])?(?:n?[dt][ae]n?(?:ki)?|n[iu]n)?\b)"
+    rf"|\bq(?P<q2>[1-4])[\s/-]+(?P<y2>{_YEAR})\b"
+)
 _DATE_PATTERN = re.compile(
     rf"\b(?P<y1>{_YEAR})-(?P<m1>\d{{2}})(?:-(?P<d1>\d{{2}}))?\b"
     rf"|\b(?P<d2>\d{{1,2}})[./](?P<m2>\d{{1,2}})[./](?P<y2>{_YEAR})\b"
@@ -146,10 +162,11 @@ _SUPERLATIVE = re.compile(
 )
 _ASCENDING = {"dusuk", "az", "kucuk", "kotu", "kisa", "ucuz"}
 _GRAINS = (
-    ("day", r"gunluk|gun\s+gun|gunlere\s+gore|gun\s+bazinda|hangi\s+gun"),
-    ("week", r"haftalik|haftalara\s+gore|hafta\s+bazinda|hangi\s+hafta"),
-    ("month", r"aylik|ay\s+ay|aylara\s+gore|ay\s+bazinda|hangi\s+ay|zamanla|zaman\s+icinde|trend[a-z]*"),
-    ("year", r"yillik|yil\s+yil|yillara\s+gore|yil\s+bazinda|hangi\s+yil"),
+    ("day", r"gunluk|gun\s+gun|gunler(?:in)?e\s+gore|gun\s+bazinda|hangi\s+gun(?:ler)?(?:de)?"),
+    ("week", r"haftalik|haftalar(?:in)?a\s+gore|hafta\s+bazinda|hangi\s+hafta(?:lar)?(?:da)?"),
+    ("month", r"aylik|ay\s+ay|aylar(?:in)?a\s+gore|ay\s+bazinda|hangi\s+ay(?:lar)?(?:da)?|zamanla|zaman\s+icinde"
+              r"|trend(?:i|in|ini|inde|ler|leri)?"),  # "Trendyol" bir kanal adıdır
+    ("year", r"yillik|yil\s+yil|yillar(?:in)?a\s+gore|yil\s+bazinda|hangi\s+yil(?:lar)?(?:da)?"),
 )
 # Toplamı anlamsız olan ölçüler: "en yüksek puanlı şehir" puanların toplamına değil ortalamasına bakar.
 _AVERAGED = vocabulary(
@@ -157,7 +174,10 @@ _AVERAGED = vocabulary(
     "age", "fiyat", "fiyatı", "price", "sıcaklık", "temperature", "süre", "süresi", "duration", "hız", "nem",
 )
 _REVENUE_WORDS = ("ciro", "gelir", "hasilat", "kazanc", "kazandiran", "satis", "harcama", "harcayan")
+_REVENUE_VERB = r"\b(?:harca|kazan)[a-z]+\b"  # "en çok harcamış", "en çok kazandırmış"
 _ENTITY_WORDS = CUSTOMER_WORDS | ORDER_WORDS
+# Yalnızca bu kelimeyle bir sütun seçilmez: "siparişlerin oranı" `indirim_oranı` demek değildir.
+_VAGUE_TOKENS = vocabulary("oran", "oranı", "yüzde", "yüzdesi", "pay", "payı", "rate", "ratio", "percent")
 _ROW_WORDS = ("kayit", "satir")
 _GENERIC_VALUES = {"evet", "hayir", "var", "yok", "true", "false", "yes", "no"}
 # Üç harfli değerler ("Web", "Van", "VIP") sorudaki günlük kelimelerle karışmasın: bunlar yalnızca aynı yazımla eşleşir.
@@ -167,7 +187,92 @@ _LEFTOVER = re.compile(
     r"\b(?:uzeri[a-z]*|ustu[a-z]*|altinda[a-z]*|arasi[a-z]*|haric[a-z]*|disinda[a-z]*|once[a-z]*|sonra[a-z]*|"
     r"itibaren|beri|buyuk|kucuk)\b"
 )
-_NEGATION = r"\s*['’]?\s*(?:[a-z]{1,4}\s+)?(?:haric[a-z]*|disinda[a-z]*|olmayan[a-z]*|degil)\b"
+_NOT_VERB = r"[a-z]{2,12}m[ae](?:y[ae]n|m[iu]s|d[iu])(?:l[ae]r)?(?:[iu]n|[iu]|[ae]|d[ae]n?)?"  # edilmeyen, gelmemiş
+_NEGATION = rf"\s*['’]?\s*(?:[a-z]{{1,4}}\s+)?(?:haric[a-z]*|disinda[a-z]*|degil|{_NOT_VERB})\b"
+_PLURAL = r"(?:l[ae]r[a-z]{0,4})?"
+_EMPTY = r"(?:bos|eksik|girilmemis|girilmeyen|belirtilmemis|belirtilmeyen|bilinmeyen|kayitsiz)"
+_ABSENT = r"(?:olmayan|bulunmayan|yok)"
+_FILLED = r"(?:dolu|girilmis|girilen|belirtilmis|belirtilen|bilinen)"
+
+# --- Soruda anlam taşımayan kelimeler. Burada, veride ve planda karşılığı olmayan her kelime soruyu durdurur. ---
+_ENDING = r"(?:l[ae]r)?(?:s?[iu])?(?:n?[iu]n|n?[ae]|n?[iu]|n?[dt][ae]n?|y?l[ae])?(?:ki)?(?:d[iu]r)?"
+_FILLER = re.compile("|".join((
+    r"ve|veya|ya|yada|ile|icin|gore|bazinda|bazli|basina|her|bir|biri|olarak|ait|ilgili|hakkinda|icinde|acaba|peki|lutfen",
+    r"hangi(?:si|leri|sinde|sinin|lerinde)?|ne|nedir|neler|nelerdir|neydi|nasil|nasildir|kac|kaci|kactir|kacar|kadar|kadardir",
+    r"kim|kimdir|kimler|kimin|m[iu]|m[iu]d[iu]r|m[iu]s[iu]n(?:[iu]z)?|var|vardir|vardi|bu|su|o|de|da|te|ta|den|dan|ten|tan|ki|deki|daki|en|yani",
+    r"tum|tumu|tumunun|butun|hepsi|genel|genelde|sadece|yalniz|yalnizca|bana|bize|ben|biz|bizim|toplamda|simdi|diger",
+    r"farkli|tane|benzersiz|ayri|tekil|kez|defa|kere|numarali|nolu|no|lu|kodlu|frekans[a-z]*|kirilim[a-z]*",
+    r"trend(?:i|in|ini|inde|ler|leri)?|sepet|set(?:i|inin|inde|indeki)?|(?:pasta|cubuk|cizgi|sutun)(?=\s+grafi)",
+    r"korelasyon[a-z]*|iliski[a-z]*|histogram[a-z]*|ozet[a-z]*|istatistik[a-z]*|describe|dagilim[a-z]*",
+    r"ay(?:i|in|inda|indaki|lar|larda|larin|lari)?|alisveris(?:l[ae]r)?(?:[iu]n|[iu]|t[ae])?",
+    rf"(?:yil|sene|tarih|donem|sayi|liste|grafi[kg]|tablo|sonuc|deger|veri|bilgi){_ENDING}",
+    # Olumlu fiiller: "gösterir misin", "veren", "yapılan", "geliyor". Olumsuz çekimler bilerek dışarıda.
+    r"(?:goster|listele|sirala|hesapla|bul|ver|al|yap|ed|et|ol|sat|gel|getir|kazan|kazandir|harca|cikar|ciz|iste|ogren|bak"
+    r"|soyle|karsilastir|gerceklestir|olustur|yer|bulun|dus|ode|kullan|tercih|git|anlat|acikla|incele|kal|icer|tasi)"
+    r"(?:[iu]?[ln])?(?:[iu]?yor|[dt][iu]|m[iu]s|y?[ae]n|[iuae]?r|m[ae]k|m[ae](?:s[iu])?(?:n[iu])?|s[iu]n|d[iu]g[iu]|t[iu]g[iu]|[iu]p)?"
+    r"(?:l[ae]r)?(?:[iu]n|[iu]|[ae]|d[ae]n?|m[iu]s[iu]n)?",
+)))
+_CHANGE = re.compile(
+    r"\b(?:fark[iı]?[a-z]{0,3}|art(?:ti|mis|is|isi|iyor)|azal(?:di|mis|is|isi|iyor)|degis(?:ti|im|imi|iyor)|buyu(?:me|mesi|du)"
+    r"|dustu|yukseldi)\b"
+)
+_NUMBER_WORDS = {"iki", "uc", "dort", "bes", "alti", "yedi", "sekiz", "dokuz", "on", "yirmi", "otuz", "elli", "yuz", "bin"}
+
+
+def _phrases(question: str) -> list[tuple[int, int]]:
+    """Sorudaki 1–6 kelimelik parçaların yerleri, uzundan kısaya; kesme işaretinden sonraki ek dışarıda kalır."""
+    words = []
+    for match in re.finditer(r"[^\s,;?!()\"“”]+", question):
+        core = re.split(r"['’]", match.group())[0].rstrip(".:")
+        if core:
+            words.append((match.start(), match.start() + len(core)))
+    return [
+        (words[i][0], words[i + size - 1][1]) for size in range(min(6, len(words)), 0, -1)
+        for i in range(len(words) - size + 1)
+    ]
+
+
+_SEPARATOR = "\x1f"
+
+
+class _ValueIndex:
+    """Bir sütunun farklı değerlerinde katlanmış tam eşleşme arar.
+
+    Değerler tek metinde birleştirilip bir kez katlanır; katlama uzunluğu değiştirmediği için bulunan yer özgün
+    metinde de aynıdır. Değerleri tek tek katlamak 300.000 satırda soru başına 8 saniye sürüyordu.
+    """
+
+    def __init__(self, series: pd.Series) -> None:
+        self.raw = _SEPARATOR + _SEPARATOR.join(value_text(series).dropna().unique()) + _SEPARATOR
+        self.folded = fold(self.raw)
+
+    def find(self, text: str) -> list[str]:
+        """Aynı yazılan bütün değerler ("Ankara", "ANKARA")."""
+        needle, found = _SEPARATOR + text + _SEPARATOR, []
+        position = self.folded.find(needle)
+        while position >= 0:
+            found.append(self.raw[position + 1:position + 1 + len(text)])
+            position = self.folded.find(needle, position + 1)
+        return found
+
+
+def names_a_person(frame: pd.DataFrame, question: str) -> bool:
+    """Soruda verideki bir kişiye ait değer (ad, müşteri numarası, adres…) geçiyor mu?
+
+    Desen maskesi "Zeynep Yılmaz"ı tanıyamaz; böyle sorular LLM'e gönderilmez, yerel ayrıştırıcı cevaplar.
+    """
+    text = fold(question)
+    grams = {text[start:end] for start, end in _phrases(question) if end - start >= 3}
+    for column in frame.columns:
+        series = frame[column]
+        if not is_key_like(series) or not MetadataGenerator.is_sensitive_column(series, column):
+            continue
+        index = _ValueIndex(series)
+        if is_person_name_column(column):  # yalnızca ad ya da soyad da kişiyi belirtir
+            index.folded += index.folded.replace(" ", _SEPARATOR)
+        if any(_SEPARATOR + gram + _SEPARATOR in index.folded for gram in grams):
+            return True
+    return False
 
 
 class QuestionParser:
@@ -188,6 +293,7 @@ class QuestionParser:
         self.filters: list[QueryFilter] = []
         self.notes: list[str] = []
         self.compared: str | None = None  # soruda birden çok değeri sayılan sütun ("Ankara ve İzmir için")
+        self.noted: set[str] = set()  # hesaba girmediği açıklamada zaten söylenen sütunlar
 
     # --- Yardımcılar ---------------------------------------------------------------------------
 
@@ -221,7 +327,7 @@ class QuestionParser:
         for column in columns:
             tokens = _column_tokens(column)
             for token in tokens if len(tokens) > 1 else []:
-                if len(token) < 3 or (token in _ENTITY_WORDS and not allow_entities):
+                if len(token) < 3 or token in _VAGUE_TOKENS or (token in _ENTITY_WORDS and not allow_entities):
                     continue
                 match = re.search(_phrase([token]), text)
                 if match and column not in best:
@@ -281,9 +387,19 @@ class QuestionParser:
         if partial:
             self._consume(partial.start, partial.end)
             return partial.column
+        beside = re.match(r"\s+([a-z]+l[iu])\b", self.remaining[end:])  # "10'dan fazla indirimli siparişlerin tutarı"
+        suffixed = self._suffixed(beside.group(1), r"l[iu]") if beside else None
+        if suffixed:
+            self._consume(end, end + beside.end())
+            return suffixed
         after = [m for m in mentions if m.start >= end and len(self.text[end:m.start].split()) <= 3]
         if after:
             return after[0].column
+        following = re.match(r"(?:\s+[a-z]+){1,2}", self.remaining[end:])  # "10'dan fazla indirimli"
+        partial = self._partial(self.numeric, following.group()) if following else None
+        if partial:
+            self._consume(end + partial.start, end + partial.end)
+            return partial.column
         measures = [c for c in self.numeric if not is_identifier_name(c) and not is_geo_coordinate_name(c)]
         return measures[0] if len(measures) == 1 else None
 
@@ -301,6 +417,14 @@ class QuestionParser:
                 f"“{self.question[match.start():match.end()].strip()}” koşulunun hangi sütuna ait olduğu anlaşılamadı. "
                 f"Sütun adını da yazın; sayısal sütunlar: {', '.join(self.numeric) or 'yok'}."
             )
+        percent = re.search(r"(?:%|\byuzde)\s*$", self.text[:match.start()])
+        if percent:
+            self._consume(*percent.span())
+        if percent or unit == "%":
+            known = self.frame[column].dropna()
+            if len(known) and known.abs().quantile(0.95) <= 1:  # oran 0–1 ölçeğinde tutuluyor
+                numbers = [round(value / 100, 10) for value in numbers]
+                self.notes.append(f"“{column}” 0–1 ölçeğinde olduğu için yüzde 100'e bölündü.")
         self.filters += [
             QueryFilter(column=column, operator=operator, value=str(value))
             for (operator, _), value in zip(conditions, numbers)
@@ -322,12 +446,18 @@ class QuestionParser:
             raw, unit, inclusive, word = match.groups()
             operator = ">" if re.match(above, word) else "<"
             self._add_number_filter(match, unit, [(operator + ("=" if inclusive else ""), raw)])
-        greater, smaller = "buyuk|fazla|yuksek|uzun|cok", "kucuk|az|dusuk|kisa"
+        greater, smaller = "buyuk|fazla|yuksek|uzun|cok|pahali", "kucuk|az|dusuk|kisa|ucuz"
         for match in re.finditer(
             rf"{_NUMBER}{_UNIT}{_ABLATIVE}\s+(daha\s+)?({greater}|{smaller})\b", self.remaining,
         ):
             raw, unit, _, word = match.groups()
             self._add_number_filter(match, unit, [(">" if word in greater.split("|") else "<", raw)])
+        repeated = re.search(r"\ben\s+(?:az|fazla|cok)\s+\d+\s+([a-z]+)\s+[a-z]+[ae]n\b", self.remaining)
+        if repeated and any(re.fullmatch(_word_pattern(word), repeated.group(1)) for word in _ENTITY_WORDS):
+            raise ValueError(  # "en az 2 sipariş veren müşteriler": grup büyüklüğüne koşul
+                f"“{self.question[repeated.start():repeated.end()]}” koşulu sohbette desteklenmiyor; "
+                "“en çok sipariş veren 10 müşteri” yazın ya da Müşteri sayfasındaki RFM segmentlerine bakın."
+            )
         for match in re.finditer(rf"\ben\s+(az|fazla)\s+{_NUMBER}{_UNIT}(?![0-9a-z])", self.remaining):
             word, raw, unit = match.groups()
             # "en fazla 3 şehir" bir koşul değil sıralama isteğidir; sütun bulunamazsa koşul sayılmaz.
@@ -340,6 +470,76 @@ class QuestionParser:
             if match and self._number(match.group(1)) is not None:
                 self.filters.append(QueryFilter(column=mention.column, value=str(self._number(match.group(1)))))
                 self._consume(mention.start, match.end())
+        for match in re.finditer(rf"\b([a-z]{{3,}})\s+{_NUMBER}\s+olan[a-z]*\b", self.remaining):  # "puanı 5 olan"
+            partial = self._partial(self.numeric, match.group(1))
+            if partial and self._number(match.group(2)) is not None:
+                self.filters.append(QueryFilter(column=partial.column, value=str(self._number(match.group(2)))))
+                self._consume(*match.span())
+        for match in re.finditer(rf"(?<![0-9.,]){_NUMBER}\s+([a-z]{{3,}}l[iu])\b", self.remaining):  # "3 adetli", "5 puanlı"
+            column = self._suffixed(match.group(2), r"l[iu]")
+            if column and not self._ranked(match.start()):
+                self.filters.append(QueryFilter(column=column, value=str(self._number(match.group(1)))))
+                self._consume(*match.span())
+
+    # --- Boş / dolu ve -lı / -sız --------------------------------------------------------------
+
+    def _suffixed(self, word: str, suffix: str) -> str | None:
+        """"indirimsiz" + "s[iu]z" → `indirim_oranı`: eki alınan kelime tek bir sayısal sütunun adında geçiyorsa."""
+        found = set()
+        for column in self.numeric:
+            for token in _column_tokens(column):
+                stem = re.sub(r"(?:s[iu]|[iu])$", "", token) if len(token) >= 4 else token
+                if len(stem) >= 3 and re.fullmatch(re.escape(stem) + suffix, word):
+                    found.add(column)
+        return next(iter(found)) if len(found) == 1 else None
+
+    def _ranked(self, start: int) -> bool:
+        """"en yüksek puanlı", "en yüksek 5 puanlı": sıralama ifadesidir, koşul değildir."""
+        return bool(re.search(r"\ben\s+[a-z]+(?:\s+\d+)?\s*$", self.text[:start]))
+
+    def _absence(self, column: str, shown: str, present: bool) -> None:
+        """"indirimsiz" → 0 olanlar, "puansız" → boş olanlar: hangisi veride daha yaygınsa; seçim söylenir."""
+        series = self.frame[column]
+        zeros = int((series == 0).sum()) if column in self.numeric else 0
+        if zeros > int(series.isna().sum()):
+            self.filters.append(QueryFilter(column=column, operator=">" if present else "==", value="0"))
+            meaning = "0'dan büyük" if present else "0 olan"
+        else:
+            self.filters.append(QueryFilter(column=column, operator="not_null" if present else "is_null"))
+            meaning = "dolu olan" if present else "boş olan"
+        self.notes.append(f"“{shown}” için “{column}” değeri {meaning} kayıtlar alındı.")
+
+    def _null_filters(self) -> None:
+        """"telefonu boş olan", "teslim tarihi eksik", "puanı olmayan", "puanı dolu"."""
+        text = self.remaining
+        pattern = rf"\s+(?:(?:bilgisi|degeri|alani)\s+)?(?:({_EMPTY})|({_ABSENT})|({_FILLED}))(?:\s+olan)?{_PLURAL}\b"
+        for match in re.finditer(pattern, text):
+            head = text[:match.start()]
+            mention = next((m for m in self._mentions(self.columns, head) if m.end == len(head)), None)
+            if mention is None:
+                last = re.search(r"[0-9a-z_]+$", head)
+                partial = self._partial(self.columns, " " * last.start() + last.group(), allow_entities=True) if last else None
+                mention = partial if partial and partial.end == len(head) else None
+            if mention is None or re.search(r"\d\s*$", head[:mention.start]):
+                continue
+            empty, absent, _ = match.groups()
+            if absent:
+                if self._positive_value(mention.column) is not None:
+                    continue  # "iade olmayan": evet/hayır sütunu, `_flag_filters` çözer
+                self._absence(mention.column, self.question[mention.start:match.end()].strip(), present=False)
+            else:
+                self.filters.append(QueryFilter(column=mention.column, operator="is_null" if empty else "not_null"))
+            self._consume(mention.start, match.end())
+
+    def _suffix_filters(self) -> None:
+        """"indirimli" / "indirimsiz", "puanlı" / "puansız" siparişler."""
+        for match in re.finditer(r"\b[a-z]{3,}?(s[iu]z|l[iu])\b", self.remaining):
+            present = match.group(1)[0] == "l"
+            column = self._suffixed(match.group(), r"l[iu]" if present else r"s[iu]z")
+            if column is None or self._ranked(match.start()) or any(item.column == column for item in self.filters):
+                continue
+            self._absence(column, self.question[match.start():match.end()], present)
+            self._consume(*match.span())
 
     @staticmethod
     def _period(match: re.Match) -> _Period | None:
@@ -360,17 +560,41 @@ class QuestionParser:
             if stamp is not None:
                 self.filters.append(QueryFilter(column=column, operator=operator, value=stamp.date().isoformat()))
 
+    @staticmethod
+    def _part_of_year(match: re.Match) -> _Period | None:
+        """Çeyrek ya da yarıyıl."""
+        parts = match.groupdict()
+        year, quarter = int(parts["y1"] or parts["y2"]), parts["q1"] or parts["q2"]
+        months = 6 if parts["p1"] == "yari" else 3
+        index = int(quarter or parts["n1"] or 0) or _ORDINALS.get(parts["w1"], 12 // months)  # "son çeyrek"
+        if index > 12 // months:
+            return None
+        first = pd.Timestamp(year=year, month=(index - 1) * months + 1, day=1)
+        return _Period(match.start(), match.end(), first, first + pd.DateOffset(months=months))
+
     def _date_filters(self) -> None:
         text = self.remaining
-        periods = [period for match in _DATE_PATTERN.finditer(text) if (period := self._period(match))]
+        periods = [period for match in _PART_PATTERN.finditer(text) if (period := self._part_of_year(match))]
+        periods += [
+            period for match in _DATE_PATTERN.finditer(text)
+            if (period := self._period(match)) and all(period.end <= p.start or p.end <= period.start for p in periods)
+        ]
+        # "Mart ile Haziran 2025 arasında": yıl iki ay için ortaktır.
+        for match in re.finditer(rf"\b({_MONTH})(?=\s*(?:ile|ila|ve|-|–)\s*(?:{_MONTH})\s+({_YEAR})\b)", text):
+            first = pd.Timestamp(year=int(match.group(2)), month=_MONTHS.index(match.group(1)) + 1, day=1)
+            if all(match.end() <= p.start or p.end <= match.start() for p in periods):
+                periods.append(_Period(match.start(), match.end(), first, first + pd.DateOffset(months=1)))
+        periods.sort(key=lambda period: period.start)
         if not self.dates:
             year_column = next((c for c in self.numeric if has_token(c, vocabulary("yıl", "year"))), None)
-            if periods and year_column:
+            whole_year = len(periods) == 1 and periods[0].after == periods[0].first + pd.DateOffset(years=1)
+            if periods and year_column and whole_year:
                 self.filters.append(QueryFilter(column=year_column, value=str(float(periods[0].first.year))))
                 self._consume(periods[0].start, periods[0].end)
             elif periods:
                 shown = self.question[periods[0].start:periods[0].end]
-                raise ValueError(f"“{shown}” koşulu uygulanamadı: veride tarih sütunu yok.")
+                reason = f"“{year_column}” yalnızca tek bir yılla süzülebilir" if year_column else "veride tarih sütunu yok"
+                raise ValueError(f"“{shown}” koşulu uygulanamadı: {reason}.")
             return
         mention = next(iter(self._mentions(self.dates)), None)
         column = mention.column if mention else self.dates[0]
@@ -451,20 +675,24 @@ class QuestionParser:
                 continue
             subject = r"[\s_\-]+".join(_word_pattern(token) for token in tokens[:-1])
             match = re.search(
-                rf"(?<![0-9a-z]){subject}\s+{verb.group(1)}(?:(m[ae])(?:y[ae]n|m[iu]s|d[iu])|(?:[ae]n|m[iu]s))[a-z]{{0,5}}\b",
+                rf"(?<![0-9a-z]){subject}\s+(?:{verb.group(1)}(?:(m[ae])(?:y[ae]n|m[iu]s|d[iu])|(?:[ae]n|m[iu]s|[iu]yor))[a-z]{{0,5}}"
+                rf"|(olmayan){_PLURAL}|olan{_PLURAL})\b",
                 self.remaining,
             )
             if match:
                 values = value_text(self.frame[column]).dropna().unique()
-                chosen = next(v for v in values if v != positive) if match.group(1) else positive
+                chosen = next(v for v in values if v != positive) if match.group(1) or match.group(2) else positive
                 self.filters.append(QueryFilter(column=column, value=str(chosen)))
                 self._consume(*match.span())
 
-    def _value_mentions(self) -> list[tuple[int, int, str, tuple[str, ...]]]:
-        """Soruda geçen kategori değerleri: (başlangıç, bitiş, sütun, aynı yazılan değerler)."""
+    def _value_mentions(self) -> list[tuple[int, int, str, tuple[str, ...], bool]]:
+        """Soruda geçen kategori değerleri: (başlangıç, bitiş, sütun, aynı yazılan değerler, olumsuz mu).
+
+        Olumsuz: "Teslim edildi" değerinin "teslim edilmeyen" çekimi.
+        """
         text = self.remaining
         names = [m for m in self._mentions(self.columns, text) if m.tokens > 1]
-        candidates: dict[tuple[int, int, str], list[str]] = {}
+        candidates: dict[tuple[int, int, str, bool], list[str]] = {}
         for column in self.categorical:
             series = self.frame[column]
             if is_identifier_column(series, column) or series.nunique() > _MAX_FILTER_CATEGORIES:
@@ -472,48 +700,83 @@ class QuestionParser:
             for value in value_text(series).dropna().unique():
                 tokens = re.findall(r"[0-9a-z]+", fold(value))
                 letters = "".join(tokens)
-                if not tokens or letters in _GENERIC_VALUES or len(letters) < 2:
+                if not tokens or letters in _GENERIC_VALUES:
                     continue
-                if len(letters) == 2 and not value.isupper():
+                if len(letters) <= 2 and not value.isupper():
                     continue
-                if len(letters) == 2 or letters in _SHORT_WORDS:  # "TR", "Kar": yalnızca aynı yazımla
+                negative = None
+                if len(letters) <= 2 or letters in _SHORT_WORDS:  # "TR", "Kar": yalnızca aynı yazımla
                     pattern, source = rf"(?<!\w){re.escape(value)}(?!\w)", self.question
+                elif len(tokens[-1]) >= 6 and re.search(r"[dt][iu]$", tokens[-1]):  # "Teslim edildi", "Tamamlandı"
+                    stem = r"[^0-9a-z]+".join([*map(re.escape, tokens[:-1]), re.escape(tokens[-1][:-2])])
+                    pattern = rf"(?<![0-9a-z]){stem}(?:[dt][iu]|m[iu]s|y?[ae]n){_PLURAL}(?![0-9a-z])"
+                    negative = rf"(?<![0-9a-z]){stem}m[ae](?:y[ae]n|m[iu]s|d[iu]){_PLURAL}(?![0-9a-z])"
+                    source = text
                 else:
                     last = _word_pattern(tokens[-1]) if len(tokens[-1]) >= 4 else re.escape(tokens[-1])
                     head = [re.escape(token) for token in tokens[:-1]]
                     pattern = r"(?<![0-9a-z])" + r"[^0-9a-z]+".join([*head, last]) + r"(?![0-9a-z])"
                     source = text
-                for match in re.finditer(pattern, source):
+                matches = [(match, False) for match in re.finditer(pattern, source)]
+                for part in fold(value).split("/") if "/" in value else ():  # "havale" → "Havale/EFT"
+                    if len(part.strip()) >= 3 and part.strip() not in _SHORT_WORDS:
+                        piece = r"[^0-9a-z]+".join(_word_pattern(token) for token in re.findall(r"[0-9a-z]+", part))
+                        matches += [(match, False) for match in re.finditer(rf"(?<![0-9a-z]){piece}(?![0-9a-z])", text)]
+                matches += [(match, True) for match in re.finditer(negative, source)] if negative else []
+                for match, is_negative in matches:
                     if not text[match.start():match.end()].strip():
                         continue
+                    if len(letters) == 1 and not self._beside_column(column, match.start(), match.end()):
+                        continue  # tek harf yalnızca sütun adının yanında değerdir: "B grubu", "deney grubu B"
                     if any(m.start <= match.start() and match.end() <= m.end for m in names):
                         continue
                     if re.match(r"\s+(?:gore|bazinda|basina)\b", text[match.end():]):
                         continue
-                    candidates.setdefault((match.start(), match.end(), column), []).append(str(value))
-        taken: list[tuple[int, int, str, tuple[str, ...]]] = []
-        # Uzun eşleşme önce gelir ("teslim edilmedi" sorusu "teslim" kayıtlarını almaz).
-        for (start, end, column), values in sorted(candidates.items(), key=lambda item: (item[0][0] - item[0][1], item[0][0])):
+                    candidates.setdefault((match.start(), match.end(), column, is_negative), []).append(str(value))
+        taken: list[tuple[int, int, str, tuple[str, ...], bool]] = []
+        # Uzun eşleşme önce gelir ("teslim edilmedi" sorusu "teslim" kayıtlarını almaz); aynı yerde değerin kendisi
+        # ("Teslim edilmedi") başka bir değerin olumsuzundan önce gelir.
+        for (start, end, column, is_negative), values in sorted(
+            candidates.items(), key=lambda item: (item[0][0] - item[0][1], item[0][3], item[0][0]),
+        ):
             if all(end <= other[0] or other[1] <= start for other in taken):
                 exact = tuple(v for v in values if fold(v) == text[start:end])
-                taken.append((start, end, column, exact or tuple(values)))
+                taken.append((start, end, column, exact or tuple(values), is_negative))
         return sorted(taken)
+
+    def _beside_column(self, column: str, start: int, end: int) -> tuple[int, int] | None:
+        """Değerin hemen yanında kendi sütununun adı ("Kitap kategorisinde", "deney grubu B") varsa yeri."""
+        phrases = [_phrase(_column_tokens(column))]
+        phrases += [_phrase([token]) for token in _column_tokens(column) if len(token) >= 3]
+        text = self.remaining
+        for phrase in phrases:
+            after = re.match(rf"\s+{phrase}", text[end:])
+            if after and not re.match(r"\s+(?:gore|bazinda|basina)\b", text[end + after.end():]):
+                return end, end + after.end()
+            before = next((m for m in re.finditer(phrase, text[:start]) if not text[m.end():start].strip()), None)
+            if before:
+                return before.span()
+        return None
 
     def _value_filters(self) -> None:
         text = self.remaining
         found = self._value_mentions()
         negated = [False] * len(found)
         for index in range(len(found) - 1, -1, -1):
-            start, end, column, _ = found[index]
-            if re.match(_NEGATION, text[end:]):
+            start, end, column, _, is_negative = found[index]
+            if is_negative or re.match(_NEGATION, text[end:]):
                 negated[index] = True
             elif index + 1 < len(found) and negated[index + 1] and found[index + 1][2] == column:
                 # "İstanbul ve Ankara hariç": olumsuzluk listenin tamamına aittir.
                 negated[index] = bool(re.fullmatch(r"\s*(?:,|ve|veya|ile)\s*", text[end:found[index + 1][0]]))
         included: dict[str, list[str]] = {}
         mentioned: dict[str, int] = {}
-        for (start, end, column, values), is_negated in zip(found, negated):
+        single = {column for column in self.categorical if sum(item[2] == column for item in found) == 1}
+        for (start, end, column, values, _), is_negated in zip(found, negated):
+            beside = self._beside_column(column, start, end) if column in single and not is_negated else None
             self._consume(start, end)
+            if beside:
+                self._consume(*beside)
             if is_negated:
                 for value in values:
                     self.filters.append(QueryFilter(column=column, operator="!=", value=value))
@@ -534,6 +797,45 @@ class QuestionParser:
                     else QueryFilter(column=column, operator="in", values=sorted(values))
                 )
 
+    def _lookup_filters(self) -> None:
+        """Çok değerli sütunlardaki tek bir değer: "MUS-01208 numaralı müşteri", "iPhone 13", "Zeynep Yılmaz"."""
+        plain = re.compile("|".join([_SUPERLATIVE.pattern, *(_phrase([word]) for word, _ in _AGG_WORDS)]))
+        blanked = {i for match in plain.finditer(self.remaining) for i in range(*match.span())}
+        unknown = [span for span in self._unexplained(self.columns) if span[0] not in blanked]
+        if not unknown:
+            return  # sıradan sorularda sütun değerleri hiç taranmaz
+        grams = [
+            (start, end) for start, end in _phrases(self.question)
+            if any(start <= a and b <= end for a, b in unknown) and (end - start >= 4 or re.search(r"\d", self.text[start:end]))
+        ]
+        for column in self.categorical + [c for c in self.numeric if is_identifier_name(c)]:
+            series = self.frame[column]
+            if not is_identifier_column(series, column) and series.nunique() <= _MAX_FILTER_CATEGORIES:
+                continue  # `_value_filters` baktı
+            index = _ValueIndex(series)
+            for start, end in grams:
+                if any(a < end and start < b for a, b in self.consumed):
+                    continue
+                found = index.find(self.text[start:end])
+                if not found:
+                    continue
+                if column in self.numeric and not self._names_entity(column, start, end):
+                    continue  # "17850" ancak "17850 numaralı müşteri" gibi yazılınca müşteri numarasıdır
+                self.filters.append(
+                    QueryFilter(column=column, value=found[0]) if len(found) == 1
+                    else QueryFilter(column=column, operator="in", values=sorted(found))
+                )
+                self._consume(start, end)
+                key = self._key_column(CUSTOMER_WORDS)
+                if key and key != column and MetadataGenerator.is_sensitive_column(series, column):
+                    people = int(self.frame.loc[series.isin(found), key].nunique())
+                    if people > 1:  # adaşlar tek kişi sanılmasın
+                        self.notes.append(f"“{found[0]}” değerini taşıyan {integer_tr(people)} farklı {key} var; hepsi alındı.")
+
+    def _names_entity(self, column: str, start: int, end: int) -> bool:
+        near = " ".join(self.text[:start].split()[-2:] + self.text[end:].split()[:3])
+        return any(re.search(_phrase([token]), near) for token in _column_tokens(column) if len(token) >= 3)
+
     # --- Ölçü, grup ve işlem -------------------------------------------------------------------
 
     def _share(self) -> tuple[str, str] | None:
@@ -542,8 +844,8 @@ class QuestionParser:
         match = re.search(rf"(?<![0-9a-z])(?:{_word_pattern('orani')}|{_word_pattern('yuzdesi')}|payi[a-z]{{0,3}})(?![0-9a-z])", text)
         if not match or any(m.start <= match.start() < m.end for m in self._mentions(self.numeric)):
             return None
-        for start, end, column, values in self._value_mentions():
-            if end <= match.start() and not text[end:match.start()].strip():
+        for start, end, column, values, is_negative in self._value_mentions():
+            if not is_negative and end <= match.start() and not text[end:match.start()].strip():
                 self._consume(start, match.end())
                 if len(values) > 1:
                     self.notes.append(f"Yalnızca “{values[0]}” yazımı sayıldı; veride başka yazımları da var ({', '.join(values[1:])}).")
@@ -567,7 +869,15 @@ class QuestionParser:
         """"kaç müşteri", "müşteri sayısı", "farklı şehir sayısı" → (ad, sayılacak sütun ya da None = kayıt)."""
         text = self.remaining
         extra = r"(?:farkli|tane|adet|benzersiz|ayri|tekil)"
-        for pattern in (rf"\bkac\s+(?:{extra}\s+)*([a-z]+)", rf"([a-z]+)\s+(?:sayi(?:si|lari)?|adedi|adetleri)[a-z]{{0,3}}\b"):
+        duration = re.search(rf"\bkac\s+(?:{extra}\s+)*(?:gun|hafta|ay|yil|saat|dakika)[a-z]{{0,4}}\b", text)
+        if duration:
+            raise ValueError(
+                f"“{self.question[duration.start():duration.end()]}” hesaplanamadı: iki tarih arasındaki süre sohbette desteklenmiyor."
+            )
+        if re.search(rf"\bkac\s+{_CURRENCY}(?![a-z])", text):
+            return None  # "kaç lira ciro": sayım değil tutar
+        for pattern in (rf"\bkac\s+(?:{extra}\s+)*([a-z]+)", rf"([a-z]+)\s+(?:sayi(?:si|lari)?|adedi|adetleri)[a-z]{{0,3}}\b",
+                        rf"([a-z]+)\s+kac\s+{extra}\b"):
             for match in re.finditer(pattern, text):
                 entity = self._entity(match.group(1))
                 if entity:
@@ -609,6 +919,11 @@ class QuestionParser:
             best = max(mentions, key=lambda m: m.tokens)
             self._consume(best.start, best.end)
             return best.column, False
+        asked = re.search(r"\b([a-z]+)\s+(?:hangisi|hangileri|kim)(?:d[iu]r)?\b", text)
+        entity = self._entity(asked.group(1)) if asked else None
+        if entity and entity[1]:
+            self._consume(asked.start(1), asked.end(1))
+            return entity[1], False
         return None, False
 
     def _numeric_group(self, target: str | None) -> str | None:
@@ -635,13 +950,14 @@ class QuestionParser:
             best = max(pool, key=lambda m: (m.tokens, m.end - m.start))
             others = sorted({m.column for m in pool} - {best.column})
             if others:
+                self.noted.update(others)
                 self.notes.append(f"Soruda birden fazla ölçü var; yalnızca “{best.column}” hesaplandı.")
             return best.column
         partial = self._partial(self.numeric, text)
         if partial:
             return partial.column
         money = amount_columns(self.frame)
-        if money and any(re.search(_phrase([word]), text) for word in _REVENUE_WORDS):
+        if money and (re.search(_REVENUE_VERB, text) or any(re.search(_phrase([word]), text) for word in _REVENUE_WORDS)):
             return money[0]
         return None
 
@@ -658,6 +974,16 @@ class QuestionParser:
         self.notes.append(f"Ölçü belirtilmediği için “{money[0]}” kullanıldı.")
         return money[0]
 
+    def _ranking_measure(self, adjective: str, group: str) -> str | None:
+        """"en pahalı 5 sipariş", "en iyi müşteri": ölçü yazılmadıysa para; "en çok/en az" ise sayım demektir."""
+        money = amount_columns(self.frame)
+        if adjective in ("cok", "fazla", "az") or not money:
+            return None
+        price = next((c for c in money if has_token(c, vocabulary("fiyat", "fiyatı", "price"))), None)
+        chosen = price if price and adjective in ("pahali", "ucuz") and not has_token(group, ORDER_WORDS) else money[0]
+        self.notes.append(f"Ölçü belirtilmediği için “{chosen}” kullanıldı.")
+        return chosen
+
     def _row_label(self) -> str:
         """Tek tek kayıtlar listelenirken yanında gösterilecek sütun: sipariş numarası ya da ilk kategori."""
         order = self._key_column(ORDER_WORDS)
@@ -670,9 +996,84 @@ class QuestionParser:
     # --- Plan ----------------------------------------------------------------------------------
 
     def parse(self) -> StructuredDataQuery:
+        query = self._build()
+        self._check_every_word_is_used(query)
+        return query
+
+    def _unexplained(self, used: Iterable[str]) -> list[tuple[int, int]]:
+        """Koşula dönüşmemiş, `used` sütunlarının adında geçmeyen ve dolgu olmayan kelimelerin yerleri."""
+        text = self.remaining
+        words = [token for column in used for token in _column_tokens(column)]
+        words += [*_ENTITY_WORDS, *_ROW_WORDS]
+        money = bool(amount_columns(self.frame))
+        words += _REVENUE_WORDS if money else ()
+        known = re.compile("|".join(dict.fromkeys(_word_pattern(word) for word in words)))
+        found = []
+        for match in re.finditer(r"[0-9a-z]+", text):
+            word = match.group()
+            if match.start() and text[match.start() - 1] in "'’":
+                continue  # "İzmir'deki": ek, önündeki kelimeye aittir
+            if known.fullmatch(word) or (money and re.fullmatch(_CURRENCY + r"(?:lik|dir)?", word)):
+                continue
+            if re.fullmatch(_NOT_VERB, word) or not _FILLER.fullmatch(word):
+                found.append(match.span())
+        return found
+
+    def _check_every_word_is_used(self, query: StructuredDataQuery) -> None:
+        """Cevap sorunun tamamını karşılamıyorsa hesaplamaz: "İzmit'te kaç sipariş var?" tüm siparişleri saymamalı."""
+        if query.operation in ("correlation", "describe"):
+            used = set(self.columns)
+        else:
+            used = {query.group_col, query.target_col, query.time_col, *(item.column for item in query.filters)} - {None}
+        spans = self._unexplained(sorted(used | self.noted))
+        broken = re.search(r"([0-9a-z_'’]+)\s+(?:gore|bazinda|bazli|basina)\b", self.text)
+        if broken and not (query.group_col or query.time_grain or spans):
+            raise ValueError(f"“{self.question[broken.start():broken.end()]}” kırılımı anlaşılamadı; gruplanacak sütunun adını yazın.")
+        if not spans:
+            return
+        change = _CHANGE.search(self.text)
+        if change:
+            raise ValueError(
+                f"“{self.question[change.start():change.end()]}” hesabı sohbette desteklenmiyor. Dönemleri yan yana görmek için "
+                "“yıllara göre toplam …” ya da “aylık …” yazın; değişimin nedenini Zaman Serisi sayfasındaki “Neden Değişti?” açıklar."
+            )
+        phrases: list[list[int]] = []
+        for start, end in spans:
+            if phrases and not self.text[phrases[-1][1]:start].strip():
+                phrases[-1][1] = end
+            else:
+                phrases.append([start, end])
+        shown = ", ".join(f"“{self.question[start:end]}”" for start, end in phrases)
+        words = [self.text[start:end] for start, end in spans]
+        hint = "Sayıları rakamla yazın. " if any(word in _NUMBER_WORDS for word in words) else ""
+        unused = [
+            next((c for c in self.columns if c not in used and self._mentions([c], " " * start + self.text[start:end])), None)
+            for start, end in phrases
+        ]
+        if all(unused):
+            raise ValueError(
+                f"“{unused[0]}” bu hesaba katılamadı: tek seferde bir kırılım ve bir ölçü hesaplanır. "
+                "Soruyu ikiye bölün; eksik cevap vermemek için hesap yapılmadı."
+            )
+        values: dict[str, str] = {}
+        for column in self.categorical:
+            if self.frame[column].nunique() <= _MAX_FILTER_CATEGORIES:
+                for value in value_text(self.frame[column]).value_counts().index:  # en sık yazım önce
+                    values.setdefault(fold(value), str(value))
+        close = [match for word in words if len(word) >= 4 for match in get_close_matches(word, values, n=1, cutoff=0.75)]
+        if close:
+            hint += f"Şunu mu demek istediniz: “{values[close[0]]}”? "
+        raise ValueError(
+            f"{shown} anlaşılamadı: bu veride böyle bir değer, sütun ya da desteklenen koşul yok. {hint}"
+            "Yanlış sonuç vermemek için hesap yapılmadı."
+        )
+
+    def _build(self) -> StructuredDataQuery:
+        self._null_filters()
         self._numeric_filters()
         self._date_filters()
         self._flag_filters()
+        self._suffix_filters()
 
         measure_spans = [(m.start, m.end) for m in self._mentions(self.numeric)]
         grain = None
@@ -685,11 +1086,17 @@ class QuestionParser:
                     break
         share = self._share()
         self._value_filters()
+        self._lookup_filters()
 
-        superlative = _SUPERLATIVE.search(self.remaining)
+        superlatives = list(_SUPERLATIVE.finditer(self.remaining))
+        # "ilk 5 en düşük tutar": yönü "ilk" değil "en düşük" belirler.
+        superlative = next((match for match in superlatives if match.group(1)), superlatives[0] if superlatives else None)
         ascending = bool(superlative and superlative.group(1) in _ASCENDING)
-        if superlative:
-            self._consume(*superlative.span())
+        for match in [*superlatives, *re.finditer(r"\bdaha\s+(?:cok|fazla|az|yuksek|dusuk)\b", self.remaining)]:
+            self._consume(*match.span())
+        correlated = re.search(r"\b(?:korelasyon|iliski)[a-z]*\b", self.remaining)
+        for match in re.finditer(r"\barasinda(?:ki)?\b", self.remaining) if correlated else ():
+            self._consume(*match.span())
         leftover = _LEFTOVER.search(self.remaining)
         if leftover:
             raise ValueError(
@@ -704,10 +1111,15 @@ class QuestionParser:
         if agg:
             self._consume(*agg[1].span())
         chosen_agg: AggFunc | None = agg[0] if agg else None
+        for word, name in _AGG_WORDS:
+            second = re.search(_phrase([word]), self.remaining) if agg and name != chosen_agg else None
+            if second and not any(start <= second.start() < end for start, end in measure_spans):
+                self._consume(*second.span())
+                self.notes.append(f"Soruda birden fazla hesap var; yalnızca {AGG_TR[chosen_agg]} hesaplandı.")
 
         text = self.remaining
         special = next((name for name, pattern in (
-            ("correlation", r"korelasyon[a-z]*"), ("histogram", r"histogram[a-z]*"),
+            ("correlation", r"(?:korelasyon|iliski)[a-z]*"), ("histogram", r"histogram[a-z]*"),
             ("describe", r"(?:ozet[a-z]*|istatistik[a-z]*|describe)"), ("distribution", r"dagilim[a-z]*"),
         ) if re.search(rf"\b{pattern}\b", text)), None)
 
@@ -715,11 +1127,20 @@ class QuestionParser:
         limit_match = re.search(r"(?<![0-9.,])(\d{1,3})(?![0-9]|[.,]\d)", self.remaining)
         limit = max(1, min(int(limit_match.group(1)), 100)) if limit_match else 10
         group, explicit_group = self._group()
-        target = None if counted else self._target(bool(superlative))
+        target = None if counted or special == "correlation" else self._target(bool(superlative))
+        if superlative and superlative.group(1) and group and not (target or counted or share or agg):
+            target = self._ranking_measure(superlative.group(1), group)
         if group is None and target and not superlative:
             group = self._numeric_group(target)
             explicit_group = group is not None
-        if limit_match and not superlative:
+        if counted and chosen_agg not in (None, "sum"):
+            raise ValueError(
+                f"Sayımın {AGG_TR[chosen_agg]} değeri tek adımda hesaplanamıyor; sayının kendisini isteyin "
+                "(ör. “aylık sipariş sayısı”, “şehirlere göre müşteri sayısı”)."
+            )
+        if limit_match and (superlative or group):
+            self._consume(*limit_match.span())
+        if limit_match and not superlative and group:
             self.notes.append(f"“{limit_match.group(1)}” sayısı en çok kaç satır gösterileceği olarak yorumlandı.")
 
         recognised = bool(
@@ -739,8 +1160,11 @@ class QuestionParser:
             column = target or group or self._default_measure()
             return self._query("histogram", f"{column} değerlerinin dağılımı (histogram) gösteriliyor.",
                                target_col=column, chart_type="histogram", **common)
-        if special == "describe" and not target and not group:
-            return self._query("describe", "Temel istatistiksel özet hazırlanıyor.", **common)
+        if special == "describe":
+            if group:
+                raise ValueError(f"Özet “{group}” kırılımıyla hazırlanamıyor; bir hesap yazın (ör. “{group} bazında ortalama”).")
+            return self._query("describe", f"{target or 'Tüm sütunlar'} için temel istatistikler gösteriliyor.",
+                               target_col=target, **common)
 
         # Ölçü ve hesap
         measure: AggFunc
@@ -756,7 +1180,7 @@ class QuestionParser:
             target = None if unique else column
             measure = "nunique" if target else "count"
             label = f"farklı {target} sayısı" if target else "kayıt sayısı"
-        elif target is None and chosen_agg is None and not (superlative and not group):
+        elif target is None and chosen_agg is None and (group or grain or not superlative):
             measure, label = "count", "kayıt sayısı"
         else:
             target = target or self._default_measure()
@@ -771,6 +1195,11 @@ class QuestionParser:
             label = f"{AGG_TR[measure]} {target}"
 
         shared = {**common, "target_col": target, "agg_func": measure, "share_value": share_value}
+        if grain and group:
+            raise ValueError(
+                f"Hem zamana hem “{group}” sütununa göre kırılım birlikte gösterilemiyor; birini seçin ya da tek bir değer "
+                f"yazın (ör. “İstanbul için aylık ciro” gibi)."
+            )
         if grain:
             return self._query("time_trend", f"{GRAIN_LABELS[grain].capitalize()} bazında {label} gösteriliyor.",
                                chart_type="line", time_col=self._time_column(), time_grain=grain, **shared)
