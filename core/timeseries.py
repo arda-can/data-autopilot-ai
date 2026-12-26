@@ -14,7 +14,6 @@ Modül yalnızca toplulaştırılmış dönem değerleriyle çalışır; ham sat
 from __future__ import annotations
 
 import logging
-import warnings
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -25,7 +24,8 @@ from pandas.tseries.frequencies import to_offset
 from pydantic import BaseModel, Field
 
 from core.columns import is_geo_coordinate_name, is_identifier_column
-from core.formatting import decimal_tr, integer_tr, localize_figure
+from core.ets import ETSFit, fit_ets
+from core.formatting import decimal_tr, integer_tr, localize_figure, percent_tr
 
 logger = logging.getLogger(__name__)
 
@@ -402,15 +402,13 @@ class TimeSeriesEngine:
             cut = n - (folds - fold) * horizon
             train, test = y.iloc[:cut].to_numpy(), y.iloc[cut:cut + horizon].to_numpy()
             fitted, model_name = self._fit(train, period)
-            model_errors.append(np.abs(np.asarray(fitted.forecast(horizon), dtype=float) - test))
+            model_errors.append(np.abs(fitted.forecast(horizon) - test))
             baseline_errors.append(np.abs(self._baseline(train, period, horizon) - test))
 
         final_fit, model_name = self._fit(y.to_numpy(), period)
-        prediction = final_fit.get_prediction(start=n, end=n + horizon - 1).summary_frame(alpha=1 - INTERVAL)
         forecast_index = pd.date_range(y.index[-1], periods=horizon + 1, freq=spec.pandas_freq)[1:]
-        mean = prediction["mean"].to_numpy(dtype=float)
-        lower = prediction["pi_lower"].to_numpy(dtype=float)
-        upper = prediction["pi_upper"].to_numpy(dtype=float)
+        mean = final_fit.forecast(horizon)
+        lower, upper = final_fit.interval(horizon, INTERVAL)
         if y.min() >= 0 and ((mean < 0).any() or (lower < 0).any()):
             mean, lower, upper = np.clip(mean, 0, None), np.clip(lower, 0, None), np.clip(upper, 0, None)
             notes.append("Negatif olamayan seride tahmin ve alt aralık sıfırda kesildi.")
@@ -475,7 +473,13 @@ class TimeSeriesEngine:
         y: pd.Series, period: int | None
     ) -> tuple[pd.Series, pd.Series | None, pd.Series, float | None]:
         if period:
-            from statsmodels.tsa.seasonal import STL
+            try:
+                from statsmodels.tsa.seasonal import STL
+            except ImportError as exc:  # Windows Akıllı Uygulama Denetimi derlenmiş modülleri engelleyebilir
+                raise ValueError(
+                    "Mevsimsellik ayrıştırması için gereken statsmodels bileşeni bu bilgisayarda yüklenemedi "
+                    f"({exc}). Diğer analizler etkilenmez."
+                ) from exc
 
             result = STL(y.to_numpy(), period=period, robust=True).fit()
             trend = pd.Series(result.trend, index=y.index)
@@ -516,36 +520,28 @@ class TimeSeriesEngine:
         ]
 
     @staticmethod
-    def _fit(values: np.ndarray, period: int | None) -> tuple[Any, str]:
+    def _fit(values: np.ndarray, period: int | None) -> tuple[ETSFit, str]:
         """Aday ETS modellerinden AICc'si en düşük olanı seçer (yalnızca verilen eğitim verisiyle).
 
         Adaylar: sönümlü trend, doğrusal trend, trendsiz. Kurulamayan aday loglanır ve atlanır;
         seçimin geriye dönük test penceresine bakmaması, değerlendirmeyi iyimser yapmaz.
         """
-        from statsmodels.tsa.exponential_smoothing.ets import ETSModel
-
         season_text = f", {period} dönemlik mevsimsellik" if period else ""
         candidates = (
-            ({"trend": "add", "damped_trend": True}, f"ETS (toplamsal, sönümlü trend{season_text})"),
-            ({"trend": "add", "damped_trend": False}, f"ETS (toplamsal, doğrusal trend{season_text})"),
-            ({"trend": None}, f"ETS (toplamsal, trendsiz{season_text})"),
+            ({"trend": True, "damped": True}, f"ETS (toplamsal, sönümlü trend{season_text})"),
+            ({"trend": True, "damped": False}, f"ETS (toplamsal, doğrusal trend{season_text})"),
+            ({"trend": False}, f"ETS (toplamsal, trendsiz{season_text})"),
         )
-        best: tuple[float, Any, str] | None = None
+        best: tuple[float, ETSFit, str] | None = None
         last_error: Exception | None = None
         for options, name in candidates:
             try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    # statsmodels 0.15: numpy girdide get_prediction çöküyor; tamsayı indeksli seri veriyoruz.
-                    fitted = ETSModel(
-                        pd.Series(values.astype(float)), error="add", seasonal="add" if period else None,
-                        seasonal_periods=period, **options,
-                    ).fit(disp=False)
-            except (ValueError, np.linalg.LinAlgError, RuntimeError) as exc:
+                fitted = fit_ets(values, period=period, **options)
+            except (ValueError, np.linalg.LinAlgError) as exc:
                 logger.warning("%s kurulamadı (%s: %s); bu aday atlandı.", name, type(exc).__name__, exc)
                 last_error = exc
                 continue
-            score = float(fitted.aicc) if np.isfinite(fitted.aicc) else float(fitted.aic)
+            score = fitted.aicc if np.isfinite(fitted.aicc) else fitted.aic
             if best is None or score < best[0]:
                 best = (score, fitted, name)
         if best is None:
@@ -571,7 +567,7 @@ class TimeSeriesEngine:
         if change is None:
             return base + "."
         if abs(change) < 0.05:
-            return f"{base}; seviye yatay seyretti (%{decimal_tr(change * 100)} değişim)."
+            return f"{base}; seviye yatay seyretti ({percent_tr(change)} değişim)."
         return f"{base}; %{decimal_tr(abs(change) * 100)} {'arttı' if change > 0 else 'azaldı'}."
 
     @staticmethod

@@ -128,6 +128,10 @@ def test_selections_survive_page_changes(app: AppTest) -> None:
     app.switch_page(MODEL).run()
     _ok(app)
     assert app.selectbox(key="autopilot_target").value == "price"
+    # Regresyon testi: problem tipi ve metrikler ekranda İngilizce adlarıyla görünüyordu.
+    assert "Model Karşılaştırması" in [item.value for item in app.subheader]
+    assert any("Regresyon" in item.value for item in app.markdown)
+    assert any({"R²", "MAE", "RMSE"} <= set(item.value.columns) for item in app.dataframe)
     app.switch_page(RAPOR).run()
     _ok(app)
     assert any("model hedefi: price" in item.value for item in app.caption)
@@ -168,7 +172,7 @@ def test_multi_table_join_flow(app: AppTest) -> None:
     app.switch_page(GENEL).run()
     app.button(key="join_button").click().run()
     _ok(app)
-    assert ("Satır Değişimi", "700 → 700") in [(item.label, item.value) for item in app.metric]
+    assert ("Satır", "700") in [(item.label, item.value) for item in app.metric]
     app.switch_page(MODEL).run()
     _ok(app)
     assert app.selectbox(key="autopilot_target").value == "order_reviews_review_score_ort"
@@ -188,11 +192,11 @@ def test_changed_file_content_refreshes_results(data_dir: Path, monkeypatch: pyt
     application.run()
     application.sidebar.selectbox[0].select("tablo.csv").run()
     _ok(application)
-    assert ("Satır Değişimi", "60 → 60") in [(item.label, item.value) for item in application.metric]
+    assert ("Satır", "60") in [(item.label, item.value) for item in application.metric]
     pd.DataFrame({"şehir": ["A", "B"] * 45, "tutar": range(90)}).to_csv(path, index=False)
     application.run()
     _ok(application)
-    assert ("Satır Değişimi", "90 → 90") in [(item.label, item.value) for item in application.metric]
+    assert ("Satır", "90") in [(item.label, item.value) for item in application.metric]
 
 
 def test_demo_button_loads_demo_dataset(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -317,3 +321,19 @@ def test_demo_link_opens_with_demo_data(monkeypatch: pytest.MonkeyPatch, tmp_pat
     _ok(application)
     assert application.session_state["data_name"] == "demo_eticaret_siparisleri.csv"
     assert "🚀 Otopilot Yönetici Özeti" in [item.value for item in application.header]
+
+
+def test_demo_button_replaces_a_selected_file(data_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Regresyon: listede bir dosya seçiliyken demo düğmesi işe yaramıyordu; seçili dosya demo verinin yerine geçiyordu."""
+    pd.DataFrame({"şehir": ["A", "B"] * 30, "tutar": range(60)}).to_csv(tmp_path / "tablo.csv", index=False)
+    monkeypatch.setenv("AUTOPILOT_DATA_DIR", str(tmp_path))
+    application = AppTest.from_file(str(ROOT / "app.py"), default_timeout=TIMEOUT)
+    application.run()
+    application.sidebar.selectbox[0].select("tablo.csv").run()
+    assert application.session_state["data_name"] == "tablo.csv"
+    application.sidebar.button(key="demo_button").click().run()
+    _ok(application)
+    assert application.session_state["data_name"] == "demo_eticaret_siparisleri.csv"
+    assert application.sidebar.selectbox[0].value == "-- Seçin --"
+    application.sidebar.selectbox[0].select("tablo.csv").run()
+    assert application.session_state["data_name"] == "tablo.csv"

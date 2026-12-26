@@ -168,3 +168,19 @@ def test_report_section(demo_result: AutopilotResult) -> None:
     assert '<p class="verdict good">' in page.split("<h2>A/B Testi</h2>")[1].split("</section>")[0]
     assert any(item.startswith("A/B testi (") for item in report.headline)
     assert render_pdf(report).startswith(b"%PDF")
+
+
+@pytest.mark.parametrize("kind", ["sayı", "mantıksal"])
+def test_zero_one_groups_and_metrics_are_detected(kind: str) -> None:
+    """Regresyon: 0/1 ya da True/False kodlanmış deneyler bulunamıyor ve seçilemiyordu."""
+    rng = np.random.default_rng(8)
+    group, converted = rng.integers(0, 2, 2000), rng.integers(0, 2, 2000)
+    frame = pd.DataFrame({"user_id": np.arange(2000) // 2, "test_group": group, "converted": converted})
+    if kind == "mantıksal":
+        frame = frame.astype({"test_group": bool, "converted": bool})
+    spec = detect_experiment(frame)
+    labels = ("0", "1") if kind == "sayı" else ("False", "True")
+    assert (spec.group_column, spec.control, spec.treatment) == ("test_group", *labels)
+    assert (spec.metric_column, spec.success_value, spec.unit_column) == ("converted", labels[1], "user_id")
+    report = ExperimentAnalyzer().analyze(frame, spec.model_copy(update={"unit_column": None})).report
+    assert report.control.mean == pytest.approx(converted[group == 0].mean())

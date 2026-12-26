@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -92,3 +93,106 @@ def test_cluster_count_is_measured_not_assumed() -> None:
                    if chart.title == "Yapay Zeka Kümeleme Haritası")
     assert ("belirgin biçimde ayrışmıyor" in insight or "zayıf ayrışıyor" in insight)
     assert "Üç küme bulundu" not in insight
+
+
+def test_charts_never_show_personal_data() -> None:
+    """Regresyon: güneş patlaması grafiği e-posta ve telefon sütunlarından çiziliyor, rapora da giriyordu."""
+    rows = 120
+    frame = pd.DataFrame({
+        "eposta": [f"kisi{index % 40}@ornek.com" for index in range(rows)],
+        "Müşteri": [["Ayşe Yılmaz", "Ali Kaya", "Can Demir"][index % 3] for index in range(rows)],
+        "kanal": ["web", "mağaza"] * 60, "bölge": ["Ege", "Marmara", "Akdeniz"] * 40,
+        "tutar": range(rows), "adet": [1, 2, 3, 4] * 30, "puan": [5, 4, 3] * 40,
+    })
+    charts, _ = AutopilotEngine()._select_charts(frame)
+    content = " ".join(chart.figure.to_json() for chart in charts)
+    assert "@ornek.com" not in content and "Ayşe" not in content and "Ay\\u015fe" not in content
+    assert any("kanal" in chart.insight for chart in charts)
+
+
+def test_cluster_map_is_sampled_for_large_data() -> None:
+    rng = np.random.default_rng(4)
+    frame = pd.DataFrame(rng.normal(size=(6_000, 3)), columns=["boy", "kilo", "nabız"])
+    charts, _ = AutopilotEngine()._select_charts(frame)
+    cluster = next(chart for chart in charts if chart.title == "Yapay Zeka Kümeleme Haritası")
+    assert cluster.sample_size == sum(len(trace.x) for trace in cluster.figure.data) == 2_500
+
+
+def test_padding_does_not_hide_duplicates_or_empty_columns() -> None:
+    frame = pd.DataFrame({"Unnamed: 0": range(40), "şehir": ["Ankara", "Ankara "] * 20, "not": ["  "] * 40,
+                          "gün": [index // 2 for index in range(40)]})
+    result = AutopilotEngine().run_full_autopilot(frame, api_key="")
+    assert list(result.cleaned_frame.columns) == ["gün"] or "not" not in result.cleaned_frame
+    assert "Unnamed: 0" not in result.cleaned_frame and len(result.cleaned_frame) == 20
+
+
+def test_small_cluster_stays_visible_in_the_sampled_map() -> None:
+    """Regresyon: 3 kayıtlık küme nokta örnekleminde kayboluyor, grafikte 6 yerine 5 küme görünüyordu."""
+    labels = pd.Series([0] * 9_000 + [1] * 990 + [2] * 3)
+    positions = AutopilotEngine._cluster_sample(labels, 2_500)
+    assert len(positions) == len(set(positions)) == 2_500
+    chosen = labels.iloc[positions].value_counts()
+    assert chosen[2] == 3 and 150 < chosen[1] < 350
+
+
+def test_chart_findings_state_measured_results() -> None:
+    """Regresyon: "ilişkiler birlikte incelendi" gibi bulgu içermeyen cümleler rapora bulgu diye giriyordu."""
+    rng = np.random.default_rng(8)
+    boy = rng.normal(170, 10, 600)
+    frame = pd.DataFrame({
+        "boy": boy, "kilo": boy * 0.9 - 80 + rng.normal(0, 3, 600), "nabız": rng.normal(70, 8, 600),
+        "uyku": rng.normal(7, 1, 600), "bölge": ["Ege"] * 400 + ["Marmara"] * 200, "cinsiyet": ["K", "K", "E"] * 200,
+    })
+    frame.loc[0, "nabız"] = 400.0
+    charts, _ = AutopilotEngine()._select_charts(frame)
+    found = {chart.title: chart.insight for chart in charts}
+    expected = frame["boy"].corr(frame["kilo"])
+    assert f"boy ile kilo arasında: r = {expected:.2f}".replace(".", ",") in found["Korelasyon Isı Haritası"]
+    assert "(güçlü, aynı yönde)" in found["Korelasyon Isı Haritası"]
+    assert "en çok birlikte değişen metrik kilo" in found["Paralel Koordinatlar"]
+    assert "“Ege – K”: 267 kayıt (%44,5)" in found["Hiyerarşik Güneş Patlaması"]
+    assert "standart sapma" in found["3 Boyutlu Metrik Uzayı"]
+    assert not any(text.endswith(("incelendi.", "gösterildi.", "görülebilir.", "görülüyor.")) for text in found.values())
+    heatmap = next(chart.figure for chart in charts if chart.title == "Korelasyon Isı Haritası")
+    assert (heatmap.layout.coloraxis.cmin, heatmap.layout.coloraxis.cmax) == (-1, 1)
+
+
+def test_weak_correlations_are_not_presented_as_findings() -> None:
+    noise = pd.DataFrame(np.random.default_rng(3).normal(size=(800, 3)), columns=["a_ölçü", "b_ölçü", "c_ölçü"])
+    noise["sabit"] = 1.0
+    charts, _ = AutopilotEngine()._select_charts(noise)
+    insight = next(chart.insight for chart in charts if chart.title == "Korelasyon Isı Haritası")
+    assert insight.startswith("Metrikler arasında belirgin bir doğrusal ilişki yok")
+
+
+def test_category_only_table_reports_the_top_value() -> None:
+    frame = pd.DataFrame({"renk": ["mavi"] * 6 + ["kırmızı"] * 3 + [None]})
+    charts, _ = AutopilotEngine()._select_charts(frame)
+    assert "en sık değer “mavi”: 6 kayıt (%66,7)" in charts[0].insight
+
+
+def test_infinite_values_do_not_stop_the_analysis() -> None:
+    """Regresyon: tek bir "inf" hücresi (sıfıra bölme kalıntısı) otopilotu İngilizce bir hatayla durduruyordu."""
+    rng = np.random.default_rng(6)
+    frame = pd.DataFrame(rng.normal(size=(80, 3)), columns=["boy", "kilo", "nabız"])
+    frame.loc[3, "boy"], frame.loc[5, "boy"] = np.inf, -np.inf
+    result = AutopilotEngine().run_full_autopilot(frame, api_key="")
+    assert result.charts and result.cleaned_frame["boy"].isna().sum() == 2 and np.isinf(frame.loc[3, "boy"])
+    log = next(item for item in result.audit_logs if item.action == "Sonsuz değerleri boş bırak")
+    assert log.column == "boy" and log.affected_count == 2
+
+
+@pytest.mark.parametrize("columns", [["Küme", "Sayı", "Kayıt Sayısı", "PC1"], [0, 1, 2, 3]])
+def test_column_names_used_by_the_charts_are_allowed(columns: list) -> None:
+    """Regresyon: "Küme" adlı bir ölçü ya da sayı adlı sütunlar grafik seçimini çökertiyordu."""
+    frame = pd.DataFrame(np.random.default_rng(2).normal(size=(60, 4)), columns=columns)
+    assert len(AutopilotEngine().run_full_autopilot(frame, api_key="").charts) == 6
+    labels = pd.DataFrame({"Sayı": ["bir", "iki"] * 20, "Kayıt Sayısı": ["az", "çok", "az", "orta"] * 10})
+    assert len(AutopilotEngine()._select_charts(labels)[0]) == 3
+
+
+def test_two_rows_do_not_produce_findings() -> None:
+    """Regresyon: iki kayıttan "r = -1,00, güçlü ilişki" ve "çarpıklık nan" bulguları çıkıyordu."""
+    frame = pd.DataFrame(np.random.default_rng(1).normal(size=(2, 4)), columns=list("abcd"))
+    charts, insights = AutopilotEngine()._select_charts(frame)
+    assert charts == [] and insights == []

@@ -53,6 +53,9 @@ def test_html_contains_sections_and_charts(orders_result: AutopilotResult) -> No
     page = render_html(report, figures, orders_result.automl_result.figure, embed_plotly=False)
     for heading in ("Yönetici Özeti", "Öneriler", "Öne Çıkan Grafikler", "Tahmin Modeli", "Veri Kalitesi", "Uygulanan İşlemler"):
         assert heading in page
+    # Regresyon testi: model tablosunun başlıkları "Accuracy", "F1-Score (Weighted)" olarak basılıyordu.
+    assert "<th>Doğruluk</th>" in page and "<th>Ağırlıklı F1</th>" in page
+    assert not any(name in page for name in ("Accuracy", "F1-Score", "R2 Score", "Importance"))
     assert page.count('class="plotly-graph-div"') == len(figures) + 1
     assert page.count("cdn.plot.ly") == 1
     assert page.startswith("<!doctype html>") and 'lang="tr"' in page

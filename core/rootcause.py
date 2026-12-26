@@ -24,7 +24,8 @@ import pandas as pd
 import plotly.graph_objects as go
 from pydantic import BaseModel
 
-from core.columns import is_identifier_name, is_text_series
+from core.columns import is_text_series, value_text
+from core.formatting import percent_tr
 from core.metadata import MetadataGenerator
 
 MetricKind = Literal["sayım", "toplam", "ortalama", "oran"]
@@ -102,9 +103,9 @@ def candidate_dimensions(frame: pd.DataFrame, exclude: tuple[str, ...] = ()) -> 
     dimensions, skipped = [], []
     for column in frame.columns:
         name = str(column)
-        if name in exclude or not is_text_series(frame[column]):
+        if name in exclude or not (is_text_series(frame[column]) or pd.api.types.is_bool_dtype(frame[column])):
             continue
-        if is_identifier_name(column) or MetadataGenerator.is_sensitive_name(column):
+        if MetadataGenerator.is_sensitive_column(frame[column], column):
             skipped.append(f"“{name}” kimlik ya da kişisel veri olduğu için boyut olarak kullanılmadı.")
         elif frame[column].nunique() > MAX_GROUPS:
             skipped.append(f"“{name}” {MAX_GROUPS}'den fazla farklı değer içerdiği için boyut olarak kullanılmadı.")
@@ -130,7 +131,7 @@ def _values(frame: pd.DataFrame, metric: MetricSpec) -> pd.Series:
         return pd.Series(1.0, index=frame.index)
     if metric.kind == "oran":
         present = frame[metric.column].notna()
-        return (frame[metric.column].astype(str) == metric.value).astype(float).where(present)
+        return (value_text(frame[metric.column]) == metric.value).astype(float).where(present)
     return pd.to_numeric(frame[metric.column], errors="coerce").astype(float)
 
 
@@ -142,7 +143,7 @@ def _aggregate(values: pd.Series, metric: MetricSpec) -> float:
 
 
 def _groups(frame: pd.DataFrame, dimension: str) -> pd.Series:
-    return frame[dimension].astype(str).where(frame[dimension].notna(), EMPTY_LABEL)
+    return value_text(frame[dimension]).where(frame[dimension].notna(), EMPTY_LABEL)
 
 
 def _decompose(
@@ -199,7 +200,7 @@ def _decompose(
 
 
 def _pct(value: float) -> str:
-    return f"%{value * 100:.1f}".replace(".", ",")
+    return percent_tr(value)
 
 
 def _dimension_summary(dimension: str, groups: list[GroupContribution], change: float, additive: bool) -> str:

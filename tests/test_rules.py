@@ -241,3 +241,12 @@ def test_report_has_rule_section_without_raw_values(demo_result: AutopilotResult
     assert "<h2>İş Kuralı Uyumu</h2>" in page and "Yapısal Hijyen" in page
     assert "@ornek.com.tr" not in page and " at ornek" not in page
     assert render_pdf(report).startswith(b"%PDF")
+
+
+def test_allowed_numbers_match_despite_missing_cells() -> None:
+    """Regresyon: boş hücreli tam sayı sütununda 1.0 ile "1" eşleşmiyor, dolu her satır ihlal sayılıyordu."""
+    frame = pd.DataFrame({"puan": [1, 2, None, 3, 9], "oran": [0.5, 1.5, 2.0, None, 0.5]})
+    mask, checked = violation_mask(frame, DataRule(kind="izinli_değerler", column="puan", values=["1", "2", "3"]))
+    assert checked == 4 and mask.tolist() == [False, False, False, False, True]
+    mask, _ = violation_mask(frame, DataRule(kind="izinli_değerler", column="oran", values=["0,5", "1.5"]))
+    assert mask.tolist() == [False, False, True, False, False]

@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 from pydantic import ValidationError
 
-from core.formatting import decimal_tr, display_frame, integer_tr
+from core.formatting import decimal_tr, display_table, escape_markdown, integer_tr
 from core.ingestion import content_signature
 from core.rules import (
     PATTERN_PRESETS, RULE_KIND_LABELS, DataRule, GeminiRuleAdvisor, violating_records,
@@ -63,27 +63,27 @@ st.caption(
 )
 for finding in after.domain_findings:
     st.warning(
-        f"{finding.column}: {finding.count} negatif değer şüpheli. "
+        f"{escape_markdown(finding.column)}: {integer_tr(finding.count)} negatif değer şüpheli. "
         "Alan kuralı gereği negatif olmamalı; kaynak kayıtları inceleyin. Değerler değiştirilmedi."
     )
 for finding in after.category_variants:
     st.info(
-        f"{finding.column}: aksan veya büyük/küçük harf farkıyla oluşmuş "
-        f"{finding.group_count} olası kategori kopyası grubu ({finding.affected_count} kayıt). "
+        f"{escape_markdown(finding.column)}: aksan veya büyük/küçük harf farkıyla oluşmuş "
+        f"{finding.group_count} olası kategori kopyası grubu ({integer_tr(finding.affected_count)} kayıt). "
         "Birleştirme öncesinde incelenmesi önerilir; değerler değiştirilmedi."
     )
 if result.plan_origin is not None:
     plan_text = f"Temizlik planı: {result.plan_origin.source} — {result.plan_origin.reason}"
-    (st.warning if result.plan_origin.error else st.caption)(plan_text)
+    (st.warning if result.plan_origin.error else st.caption)(escape_markdown(plan_text))
 for rejected in result.rejected_actions:
-    st.warning(
+    st.warning(escape_markdown(
         f"Plan önerisi uygulanmadı — “{rejected.column}” için {rejected.action}: {rejected.rejection} "
         f"(Plan gerekçesi: {rejected.plan_reason})"
-    )
+    ))
 if result.outliers:
     with st.expander(f"Şüpheli aykırı değerler: {len(result.outliers)} sütun (değiştirilmedi)"):
         st.dataframe(
-            display_frame(pd.DataFrame([item.model_dump() for item in result.outliers]).rename(columns={
+            display_table(pd.DataFrame([item.model_dump() for item in result.outliers]).rename(columns={
                 "column": "Sütun", "count": "Aykırı Sayısı", "ratio": "Oran",
                 "lower_bound": "Alt Sınır", "upper_bound": "Üst Sınır",
                 "min": "En Küçük", "max": "En Büyük", "method": "Yöntem",
@@ -106,7 +106,7 @@ if candidates:
     for rule in candidates:
         key = f"rule_on_{rule_id(rule)}"
         enabled = st.checkbox(
-            f"{rule.describe()} · {rule.source}", value=remembered(key, True), key=key, help=rule.reason or None,
+            f"{escape_markdown(rule.describe())} · {rule.source}", value=remembered(key, True), key=key, help=rule.reason or None,
         )
         remember(key, enabled)
 
@@ -121,9 +121,11 @@ if api_key and st.button("Gemini ile kural öner", key="rules_gemini_button"):
     st.rerun()
 if remembered("gemini_origin"):
     origin = remembered("gemini_origin")
-    (st.warning if origin["error"] else st.caption)(f"Kural önerisi: {origin['source']} — {origin['reason']}")
+    (st.warning if origin["error"] else st.caption)(
+        escape_markdown(f"Kural önerisi: {origin['source']} — {origin['reason']}")
+    )
     for item in remembered("gemini_rejected", []):
-        st.caption(f"Reddedilen öneri — {item['description']}: {item['reason']}")
+        st.caption(escape_markdown(f"Reddedilen öneri — {item['description']}: {item['reason']}"))
 
 with st.expander("Kural ekle"):
     kind_labels = {label: kind for kind, label in RULE_KIND_LABELS.items()}
@@ -194,7 +196,7 @@ if rule_file is not None and remembered("rule_file_signature") != content_signat
 
 def _show_rule_report() -> None:
     st.dataframe(
-        display_frame(pd.DataFrame([
+        display_table(pd.DataFrame([
             {
                 "Kural": item.description, "Tür": RULE_KIND_LABELS[item.rule.kind], "Kaynak": item.rule.source,
                 "Kontrol edilen": item.checked, "İhlal": item.violations, "Uyum": item.compliance,
@@ -206,7 +208,7 @@ def _show_rule_report() -> None:
     )
     for item in rule_report.results:
         if item.error:
-            st.warning(f"Uygulanamayan kural — {item.description}: {item.error}")
+            st.warning(escape_markdown(f"Uygulanamayan kural — {item.description}: {item.error}"))
     st.caption(rule_report.method_note)
     records = violating_records(cleaned, rule_matrix)
     if len(records):
@@ -215,7 +217,7 @@ def _show_rule_report() -> None:
             "text/csv", key="rules_download",
         )
         with st.expander("İhlal eden kayıtlar (ilk 100)"):
-            st.dataframe(display_frame(records.head(100)), width="stretch", hide_index=True)
+            st.dataframe(display_table(records.head(100)), width="stretch", hide_index=True)
 
 
 if rule_report is None:
@@ -226,7 +228,7 @@ else:
 st.header("🔍 Detaylar")
 with st.expander("Audit Log'u göster"):
     st.dataframe(
-        display_frame(pd.DataFrame([item.model_dump() for item in result.audit_logs])),
+        display_table(pd.DataFrame([item.model_dump() for item in result.audit_logs])),
         width="stretch", hide_index=True,
     )
 with st.expander("KVKK maskeli Metadata Kartını göster"):

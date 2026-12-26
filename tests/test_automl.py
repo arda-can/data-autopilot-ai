@@ -145,6 +145,10 @@ def test_model_is_selected_by_cross_validation_not_test(orders: pd.DataFrame) ->
     assert result.cv_folds == 5 and result.split_method.startswith("rastgele")
     assert "5 katlı çapraz doğrulamayla seçildi" in result.verdict
     assert result.cv_score == pytest.approx(non_baseline[cv_column].max())
+    # Regresyon testi: hüküm metni ve grafik eksenleri İngilizce metrik adı gösteriyordu.
+    assert "test R²" in result.verdict and "R2 Score" not in result.verdict
+    assert result.figure.layout.xaxis.title.text == "Önem"
+    assert result.figure.layout.yaxis.title.text == "Özellik"
 
 
 def test_time_split_tests_on_the_latest_period() -> None:
@@ -156,7 +160,7 @@ def test_time_split_tests_on_the_latest_period() -> None:
     result = AutoMLEngine().run(frame, "y", time_column="tarih")
     assert result.split_method.startswith("zamana göre (tarih") and result.time_column == "tarih"
     assert result.test_rows == 80 and result.beats_baseline
-    test_months = set(result.background["tarih_month"])
+    test_months = set(result.background["tarih (ay)"])
     latest = frame.sort_values("tarih").iloc[-80:]
     assert test_months <= set(latest["tarih"].dt.month)
     with pytest.raises(ValueError, match="tarih sütunu olmalı"):
@@ -176,3 +180,34 @@ def test_known_columns_suppress_leakage_warning_but_are_recorded(orders: pd.Data
     result = AutoMLEngine().run(frame, "order_status", known_columns=["order_delivered_customer_date"])
     assert result.leakage_warnings == [] and result.leakage_suspects == []
     assert result.acknowledged_columns == ["order_delivered_customer_date"]
+
+
+@pytest.mark.parametrize("name", ["is_late", "late_delivery", "platform", "high_value", "current_member"])
+def test_two_valued_target_is_always_classification(name: str) -> None:
+    """Regresyon: "late" içindeki "lat" ya da "value" kelimesi 0/1 hedefi regresyona çeviriyordu."""
+    assert AutoMLEngine._problem_type(pd.Series([0, 1] * 50), name) == "Classification"
+
+
+def test_problem_type_does_not_depend_on_missing_cells() -> None:
+    whole = pd.Series([1, 2, 3, 4, 5] * 40)
+    assert AutoMLEngine._problem_type(whole, "sınıf") == AutoMLEngine._problem_type(whole.astype(float), "sınıf")
+    assert AutoMLEngine._problem_type(pd.Series([10.5, 20.0, 30.25] * 40), "tutar") == "Regression"
+    assert AutoMLEngine._problem_type(whole, "TUTARI") == "Regression"
+
+
+def test_boolean_features_do_not_break_training() -> None:
+    """Regresyon: mantıksal sütun içeren veride bütün modeller "All the 5 fits failed" ile düşüyordu."""
+    rng = np.random.default_rng(2)
+    member = rng.random(300) < 0.5
+    frame = pd.DataFrame({"üye": member, "yaş": rng.integers(18, 70, 300),
+                          "sonuç": np.where(member ^ (rng.random(300) < 0.1), "evet", "hayır")})
+    result = AutoMLEngine().run(frame, "sonuç")
+    assert result.beats_baseline and result.feature_importance["Feature"].iloc[0] == "üye"
+    assert set(result.background["üye"].unique()) == {"True", "False"}
+
+
+def test_day_difference_is_named_in_its_natural_direction() -> None:
+    order = pd.Series(pd.date_range("2024-01-01", periods=100, freq="7D"))
+    delivery = (order + pd.Timedelta(days=3)).where(order < "2024-06-01")  # yeni siparişler teslim edilmedi
+    features = AutoMLEngine._prepare_features(pd.DataFrame({"sipariş": order, "teslim": delivery}))
+    assert features["teslim − sipariş (gün)"].dropna().eq(3).all()

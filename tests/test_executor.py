@@ -162,3 +162,29 @@ def test_audit_samples_for_dropped_mostly_empty_column(dirty: pd.DataFrame) -> N
     executor.drop_high_null_columns(dirty)
     sparse = next(log for log in executor.audit_logs if log.column == "Neredeyse Boş")
     assert sparse.before_sample == ["var"] * 5 and sparse.sample_rows[0] >= 190
+
+
+def test_unreadable_dates_are_logged_separately() -> None:
+    """Regresyon: okunamayan tarihler boşalıyor ama audit kaydı bundan söz etmiyordu."""
+    frame = pd.DataFrame({"tarih": ["2024-01-05"] * 85 + ["bilinmiyor"] * 15})
+    executor = ActionExecutor()
+    cleaned = executor.parse_datetime_columns(frame)
+    converted, lost = executor.audit_logs
+    assert (converted.affected_count, lost.affected_count) == (85, 15)
+    assert lost.action == "Okunamayan tarihleri boş bırak" and set(lost.before_sample) == {"bilinmiyor"}
+    assert "bilinmiyor" not in lost.reason  # gerekçe rapora girer, ham değer girmez
+    assert int(cleaned["tarih"].isna().sum()) == 15
+
+
+def test_whitespace_only_cells_become_missing() -> None:
+    executor = ActionExecutor()
+    cleaned = executor.strip_whitespace(pd.DataFrame({"şehir": ["Ankara", "   ", " İzmir ", None]}))
+    assert cleaned["şehir"].isna().tolist() == [False, True, False, True]
+    assert executor.audit_logs[0].affected_count == 2 and "1 hücre eksik değer sayıldı" in executor.audit_logs[0].reason
+
+
+def test_saved_row_index_is_dropped_only_when_it_is_one() -> None:
+    frame = pd.DataFrame({"Unnamed: 0": range(5), "Unnamed: 1": [3, 1, 4, 1, 5], "sıra": range(5)})
+    executor = ActionExecutor()
+    assert list(executor.drop_saved_index(frame).columns) == ["Unnamed: 1", "sıra"]
+    assert [log.action for log in executor.audit_logs] == ["Satır numarasını kaldır"]

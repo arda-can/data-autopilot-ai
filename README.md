@@ -32,7 +32,7 @@ Ekran görüntüleri: [`docs/ekranlar/`](docs/ekranlar/).
 **Güvenlik ve dürüstlük**
 
 - **LLM kod çalıştırmaz, yalnızca plan yapar.** Gemini, Pydantic şemasıyla doğrulanan bir JSON döndürür (temizlik planı ya da veri kuralı). Dönüşümleri önceden yazılmış güvenli fonksiyonlar uygular. Kod tabanında `exec`/`eval` yoktur.
-- **Kişisel veri LLM'e gitmez.** Ham satır gönderilmez. E-posta, telefon, TC kimlik, IBAN ve kart numarası maskelenir; hassas sütunların örnekleri ve istatistikleri tümüyle gizlenir.
+- **Kişisel veri LLM'e gitmez.** Ham satır gönderilmez. E-posta, telefon, TC kimlik, IBAN ve kart numarası maskelenir; hassas sütunların (kişi adları dahil) örnekleri ve istatistikleri tümüyle gizlenir, bu sütunlar grafiklere de girmez.
 - **Veri sızıntısı yok.** Eksik doldurma ve ölçekleme yalnızca eğitim bölmesinden öğrenilir. Temizlenmiş veride eksikler ve aykırı değerler uydurulmaz, yalnızca raporlanır.
 - **Metrik parlatılmaz.** Taban modeli geçemeyen model "tahmin edilemiyor" diye bildirilir. Kural tanımlanmamışsa uyum skoru gösterilmez. Gözlenmemiş kohort hücreleri boş kalır, 0 sayılmaz. SRM alarmında A/B sonucu yorumlanmaz.
 - **Her değişiklik kayıtlı.** Hangi sütuna ne yapıldığı ve kaç satırın etkilendiği audit log'da görünür.
@@ -46,7 +46,7 @@ Ekran görüntüleri: [`docs/ekranlar/`](docs/ekranlar/).
 - **AutoML.** Çapraz doğrulamayla seçim, seçime katılmayan test bölmesi, zamana göre bölme, "tahmin anı" ayarları, sızıntı uyarısı, kısmi bağımlılık ve what-if.
 - **Zaman serisi ve dönem karşılaştırması.** Trend, haftalık/yıllık döngü, olağan dışı dönemler ve aralıklı tahmin (naif tahmine karşı geriye dönük test); iki dönem ya da iki dosya arasında PSI ile trafik ışığı.
 - **Çoklu tablo.** `data/` içindeki tabloların ortak anahtarları bulunur; satır sayısını koruyan, onaylı bir planla tek tabloya getirilir.
-- **Şeffaf sohbet.** "İstanbul için 2018'de aylık harcama" gibi koşullu sorular; her cevabın altında eşdeğer pandas ve SQL.
+- **Şeffaf sohbet.** "İstanbul için 2025'te aylık toplam tutar", "en çok sipariş veren 5 şehir", "iade oranı kanala göre nasıl" gibi sorular; her cevabın altında eşdeğer pandas ve SQL.
 - **API anahtarı olmadan da çalışır.** Anahtar yoksa kurallı yerel planlayıcı devreye girer.
 
 ## Kurulum
@@ -87,7 +87,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-381 test; bunların 14'ü Streamlit AppTest ile uçtan uca arayüz testidir. Testler sentetik veriyle çalışır ve API anahtarı kullanmaz: Gemini yolları sahte SDK yanıtlarıyla sınanır.
+627 test; bunların 15'i Streamlit AppTest ile uçtan uca arayüz testidir. Testler sentetik veriyle çalışır ve API anahtarı kullanmaz: Gemini yolları sahte SDK yanıtlarıyla sınanır.
 
 README'deki GIF ve ekran görüntüleri `scripts/demo_capture.py` ile yeniden üretilir: yerel sunucuyu başlatır, Chrome'u başsız açıp demo akışını gezer.
 
@@ -97,14 +97,15 @@ README'deki GIF ve ekran görüntüleri `scripts/demo_capture.py` ile yeniden ü
 - "Neden değişti?" bir muhasebe ayrıştırmasıdır, nedensellik kanıtı değildir; boyutlar ayrı ayrı incelenir.
 - Müşteri değeri tarihseldir ve gelir bazlıdır (kâr marjı yok); tahmin modeli değildir.
 - AutoML tek tabloda en fazla 10.000 satırlık örneklemle eğitilir; rapor bunu belirtir.
-- Leaderboard metrik adları (`R2 Score`, `Accuracy`) ve Streamlit'in dosya yükleme düğmesi İngilizcedir.
+- Streamlit'in dosya yükleme düğmesi ("Upload") İngilizcedir; model adları scikit-learn'deki adlarıyla gösterilir.
+- Sohbet API anahtarı olmadan sınırlı bir kural kümesiyle çalışır; anlayamadığı koşulu atlamak yerine hata verir.
 
 ## Mimari
 
 ```
 app.py               Streamlit giriş noktası: veri kaynağı, ?demo=1, sayfa gezintisi
 views/               Sayfalar: Genel Bakış, Kalite, Zaman Serisi, Model, Müşteri, Deney, Rapor (yalnızca sunum)
-core/ingestion.py    Dosya okuma, encoding ve ayraç tespiti
+core/ingestion.py    Dosya okuma, encoding ve ayraç tespiti, Excel sayfası seçimi
 core/columns.py      Sütun tipi çıkarımı: metin, sayı, tarih, kimlik
 core/health.py       Yapısal hijyen skoru ve aykırı değer raporu
 core/rules.py        Veri kuralları ve iş kuralı uyumu
@@ -117,8 +118,10 @@ core/planner.py      Gemini planlayıcı + kurallı fallback
 core/executor.py     Deterministik dönüşümler ve audit log
 core/autopilot.py    Orkestrasyon, grafik seçimi, hedef önerisi
 core/automl.py       Sızıntısız model karşılaştırması
-core/chat.py         Doğal dil sorusu → yapılandırılmış sorgu (+ pandas/SQL karşılığı)
+core/chat.py         Sorgu planını çalıştırır (+ pandas/SQL karşılığı)
+core/chat_parser.py  Türkçe soru → yapılandırılmış sorgu (API anahtarı olmadan)
 core/timeseries.py   Zaman serisi: trend, mevsimsellik, anomali, tahmin
+core/ets.py          Üstel düzeltme (ETS) modeli: kesin en çok olabilirlik, tahmin aralığı
 core/drift.py        Dönem karşılaştırması: şema, eksik oranı, PSI
 core/relations.py    Çoklu tablo: anahtar keşfi ve güvenli birleştirme
 core/explain.py      Kısmi bağımlılık ve what-if
