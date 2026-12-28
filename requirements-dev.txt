@@ -1,5 +1,7 @@
 -r requirements.txt
 pytest==9.2.0
+# Yalnızca testlerde: ETS ve A/B testi sonuçları bağımsız bir uygulamayla karşılaştırılır
+statsmodels==0.15.0
 # scripts/demo_capture.py (README GIF'i): Chrome DevTools istemcisi ve GIF yazımı
 websocket-client==1.9.2
 pillow==12.3.0

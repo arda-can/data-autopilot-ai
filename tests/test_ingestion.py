@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from io import BytesIO
+
 import pandas as pd
 import pytest
 
-from core.ingestion import detect_delimiter, list_local_csv_files, read_tabular_file
+from core.ingestion import detect_delimiter, excel_sheets, list_local_csv_files, read_tabular_file
 
 
 def test_semicolon_file_with_commas_inside_quotes() -> None:
@@ -89,3 +91,37 @@ def test_signatures_follow_content_not_name_or_size() -> None:
     assert frame_signature(frame) != frame_signature(frame.assign(y=["a", "b", "d"]))
     assert frame_signature(frame) != frame_signature(frame.rename(columns={"y": "z"}))
     assert frame_signature(frame) != frame_signature(frame.astype({"x": float}))
+
+
+def test_pipe_delimiter_is_detected() -> None:
+    frame = read_tabular_file("ad|tutar\nA, B|1,5\nC|2,5\n".encode(), "veri.csv")
+    assert list(frame.columns) == ["ad", "tutar"] and len(frame) == 2
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-8-sig"])
+def test_files_with_byte_order_mark(encoding: str) -> None:
+    frame = read_tabular_file("şehir\ttutar\nIğdır\t5\nMuş\t6\n".encode(encoding), "veri.csv")
+    assert list(frame.columns) == ["şehir", "tutar"] and frame["şehir"].tolist() == ["Iğdır", "Muş"]
+
+
+def _workbook(**sheets: pd.DataFrame) -> bytes:
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for name, frame in sheets.items():
+            frame.to_excel(writer, sheet_name=name, index=False)
+    return buffer.getvalue()
+
+
+def test_excel_headers_are_always_text() -> None:
+    """Regresyon: 2023, 2024 gibi başlıklar sayı kalıyor, sütunu metin adıyla arayan sayfalar bulamıyordu."""
+    raw = _workbook(Sayfa=pd.DataFrame([[1, 2, 3]], columns=[2023, 2024, pd.Timestamp("2024-05-01")]))
+    assert list(read_tabular_file(raw, "a.xlsx").columns) == ["2023", "2024", "2024-05-01"]
+
+
+def test_excel_sheets_can_be_listed_and_chosen() -> None:
+    """Regresyon: çok sayfalı dosyada yalnızca ilk sayfa okunuyor ve bu söylenmiyordu."""
+    raw = _workbook(Kapak=pd.DataFrame(), Ocak=pd.DataFrame({"x": [1]}), Şubat=pd.DataFrame({"y": [2, 3]}))
+    assert excel_sheets(raw, "a.xlsx") == ["Ocak", "Şubat"]
+    assert list(read_tabular_file(raw, "a.xlsx").columns) == ["x"]  # boş kapak sayfası atlanır
+    assert read_tabular_file(raw, "a.xlsx", sheet="Şubat")["y"].tolist() == [2, 3]
+    assert excel_sheets(b"bozuk", "a.xlsx") == [] and excel_sheets(b"a,b", "a.csv") == []

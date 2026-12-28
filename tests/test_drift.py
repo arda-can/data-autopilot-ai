@@ -61,7 +61,7 @@ def test_category_share_shift_is_detected(shifted: DriftReport) -> None:
 
 def test_free_text_is_compared_only_by_missing_ratio(shifted: DriftReport) -> None:
     note = _by_column(shifted)["not"]
-    assert note.test == "Yalnızca eksik oranı" and note.psi == 0
+    assert note.test == "Yalnızca eksik oranı" and note.psi is None
     assert "neredeyse her satırı benzersiz" in note.explanation
     assert note.status == "kırmızı" and note.missing_current == pytest.approx(0.3)
 

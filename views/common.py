@@ -20,6 +20,7 @@ from core.autopilot import AutopilotEngine, AutopilotResult
 from core.automl import AutoMLEngine
 from core.customers import CustomerAnalysis, CustomerAnalyzer, CustomerColumns, detect_customer_columns
 from core.explain import ModelExplainer
+from core.formatting import escape_markdown
 from core.relations import RelationFinder, load_tables
 from core.rules import DataRule, RuleReport, evaluate_rules, suggest_rules
 from core.timeseries import TimeSeriesEngine, date_columns
@@ -27,6 +28,10 @@ from core.timeseries import TimeSeriesEngine, date_columns
 MEMORY_PREFIX = "_hatirla_"
 NO_TARGET = "-- Hedef seçin --"
 DEFAULT_AUTOML_SETTINGS: tuple = (None, (), ())
+# Veri imzasıyla anahtarlanan hesap önbellekleri; veri değişince önceki verinin sonuçları bellekte tutulmaz.
+DATASET_CACHES = (
+    "timeseries_cache", "rule_suggestion_cache", "rule_cache", "customer_cache", "automl_cache", "explain_cache",
+)
 SINGLE_TABLE = "Tek tablo"
 
 
@@ -60,6 +65,8 @@ def set_dataset(frame, signature: str, name: str) -> None:
     st.session_state.data_signature = signature
     st.session_state.data_name = name
     st.session_state.autopilot_result = None
+    for cache in DATASET_CACHES:
+        st.session_state.pop(cache, None)
     forget_selections()
 
 
@@ -120,7 +127,7 @@ def require_result() -> AutopilotResult:
                 else:
                     st.session_state.autopilot_result = AutopilotEngine().run_full_autopilot(frame, api_key=api_key)
             except (ValueError, TypeError, KeyError) as exc:
-                st.error(f"Otopilot çalıştırılamadı: {exc}")
+                st.error(f"Otopilot çalıştırılamadı: {escape_markdown(exc)}")
                 st.stop()
     return st.session_state.autopilot_result
 
@@ -131,8 +138,10 @@ def default_timeseries_request(result: AutopilotResult) -> tuple | None:
     dates = date_columns(result.cleaned_frame)
     if not dates:
         return None
-    default_date = result.timeseries.summary.date_column if result.timeseries is not None else dates[0]
-    return (default_date, None, "auto")
+    if result.timeseries is None:
+        return (dates[0], None, None, "auto")
+    summary = result.timeseries.summary
+    return (summary.date_column, summary.value_column, summary.aggregation, "auto")
 
 
 def timeseries_request(result: AutopilotResult) -> tuple | None:
@@ -149,7 +158,8 @@ def timeseries_for(result: AutopilotResult, request: tuple | None) -> tuple:
     if key not in cache:
         try:
             cache[key] = TimeSeriesEngine().analyze(
-                result.cleaned_frame, date_column=request[0], value_column=request[1], frequency=request[2]
+                result.cleaned_frame, date_column=request[0], value_column=request[1], aggregation=request[2],
+                frequency=request[3],
             )
         except ValueError as exc:
             cache[key] = f"Zaman serisi analizi yapılamadı: {exc}"
@@ -249,7 +259,9 @@ def default_customer_request(result: AutopilotResult) -> tuple | None:
 
 def customer_request(result: AutopilotResult) -> tuple | None:
     """(müşteri, tarih, tutar, sipariş, pencere, kırılım); Müşteri sayfası açılmadıysa otomatik bulunan sütunlar."""
-    return remembered("customer_request", default_customer_request(result))
+    request = remembered("customer_request", default_customer_request(result))
+    # Sütunları kullanıcı seçmeden analiz yapılmaz: sensör verisinde cihaz "müşteri", sıcaklık "tutar" sayılmasın.
+    return None if request is None or None in request[:3] else request
 
 
 def customer_analysis_for(result: AutopilotResult, request: tuple | None) -> CustomerAnalysis | str | None:

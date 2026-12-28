@@ -4,8 +4,9 @@ Akış:
 1. Kayıtlar seçilen frekansta (günlük/haftalık/aylık) sayılır veya bir ölçü sütunu toplanır.
 2. Tam kapsanmayan ve seyrek kenar dönemler analiz dışı bırakılır (ör. veri setinin başındaki
    deneme ayları); bu, okura not olarak bildirilir.
-3. STL ile trend ve mevsimsellik ayrıştırılır; artıklardan olağan dışı dönemler bulunur.
-4. AICc ile seçilen ETS modeli, naif (mevsimsel) tahmine karşı birden çok pencerede geriye dönük test edilir.
+3. Eğilim ve dönemsel etki ayrıştırılır (`core/decompose.py`); döngünün rastgele dalgalanmadan ayırt edilip
+   edilemediği sınanır, artıklardan olağan dışı dönemler bulunur.
+4. AICc ile seçilen ETS modeli, en güçlü basit yönteme karşı birden çok pencerede geriye dönük test edilir.
 5. Tüm seriyle yeniden kurulan model, %80 tahmin aralığıyla ileriye tahmin üretir.
 
 Modül yalnızca toplulaştırılmış dönem değerleriyle çalışır; ham satır döndürmez.
@@ -14,7 +15,6 @@ Modül yalnızca toplulaştırılmış dönem değerleriyle çalışır; ham sat
 from __future__ import annotations
 
 import logging
-import warnings
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -24,24 +24,35 @@ import plotly.graph_objects as go
 from pandas.tseries.frequencies import to_offset
 from pydantic import BaseModel, Field
 
-from core.columns import is_geo_coordinate_name, is_identifier_column
-from core.formatting import decimal_tr, integer_tr, localize_figure
+from core.columns import has_token, is_averaged_name, is_geo_coordinate_name, is_identifier_column, vocabulary
+from core.decompose import OUTLIER_Z, Structure, decompose
+from core.ets import ETSFit, fit_ets
+from core.formatting import decimal_tr, integer_tr, localize_figure, percent_tr, short_tr
+from core.health import is_nonnegative_name
 
 logger = logging.getLogger(__name__)
 
 FrequencyCode = Literal["D", "W", "M"]
+Aggregation = Literal["toplam", "ortalama"]
 
 MIN_POINTS = 12
 SPARSE_RATIO = 0.10
 MAX_ZERO_SHARE = 0.20
 EDGE_COVERAGE = 0.90
 CENSOR_RATIO = 0.50
-ANOMALY_Z = 4.0
+ANOMALY_Z = OUTLIER_Z
 MAX_ANOMALIES = 5
 BACKTEST_FOLDS = 3
 SKILL_THRESHOLD = 0.05
 INTERVAL = 0.80
 _MIN_TRAIN_NON_SEASONAL = 10
+_MIN_CYCLES = 3
+# Dönem başına kayıt sayısı bundan az oynuyorsa kayıtlar düzenli tutuluyor demektir (sensör, aylık özet tablo).
+REGULAR_VARIATION = 0.05
+_MAIN_MEASURES = vocabulary(
+    "tutar", "tutarı", "ciro", "gelir", "geliri", "satış", "satışlar", "satışı", "revenue", "sales", "amount", "total",
+    "toplam", "harcama", "tüketim", "tüketimi", "consumption", "üretim", "production", "talep", "demand",
+)
 
 MONTHS_TR = ("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
              "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık")
@@ -64,15 +75,16 @@ class _Spec:
     reference_window: int
     cycle: str        # "Haftalık"
     slot: str         # profil biriminin adı: "gün" / "ay"
+    slots: str        # "günler" / "aylar"
     baseline: str
 
 
 _SPECS: dict[str, _Spec] = {
-    "M": _Spec("M", "MS", 12, 3, 3, "aylık", "ay", "ayın", "ayda", 2, 1, 6, "Yıllık", "ay",
+    "M": _Spec("M", "MS", 12, 3, 3, "aylık", "ay", "ayın", "ayda", 2, 1, 6, "Yıllık", "ay", "aylar",
                "mevsimsel naif (geçen yılın aynı ayı)"),
-    "W": _Spec("W", "W-MON", 52, 8, 8, "haftalık", "hafta", "haftanın", "haftada", 3, 2, 8, "Yıllık", "ay",
+    "W": _Spec("W", "W-MON", 52, 8, 8, "haftalık", "hafta", "haftanın", "haftada", 3, 2, 8, "Yıllık", "ay", "aylar",
                "mevsimsel naif (geçen yılın aynı haftası)"),
-    "D": _Spec("D", "D", 7, 28, 28, "günlük", "gün", "günün", "günde", 14, 7, 28, "Haftalık", "gün",
+    "D": _Spec("D", "D", 7, 28, 28, "günlük", "gün", "günün", "günde", 14, 7, 28, "Haftalık", "gün", "günler",
                "mevsimsel naif (geçen haftanın aynı günü)"),
 }
 _AUTO_ORDER: tuple[FrequencyCode, ...] = ("M", "W", "D")
@@ -103,6 +115,7 @@ class TimeSeriesSummary(BaseModel):
 
     date_column: str
     value_column: str | None = None
+    aggregation: Aggregation | None = None  # None: kayıt sayısı
     value_label: str
     frequency: FrequencyCode
     frequency_label: str
@@ -160,8 +173,13 @@ def format_period(value: pd.Timestamp | str, frequency: str) -> str:
     return f"{text} haftası" if frequency == "W" else text
 
 
+def _amount(value: float) -> str:
+    """Küçük ölçüler (indirim oranı 0,08) tek ondalıkla "0,1" görünmesin."""
+    return decimal_tr(value) if abs(value) >= 10 else short_tr(value)
+
+
 def _signed(value: float) -> str:
-    return f"{'+' if value >= 0 else '−'}{decimal_tr(abs(value))}"
+    return f"{'+' if value >= 0 else '−'}{_amount(abs(value))}"
 
 
 def date_columns(frame: pd.DataFrame) -> list[str]:
@@ -186,6 +204,39 @@ def value_columns(frame: pd.DataFrame) -> list[str]:
         and not is_geo_coordinate_name(column)
         and frame[column].nunique(dropna=True) > 1
     ]
+
+
+def default_aggregation(column: str) -> Aggregation:
+    """Puan, oran, sıcaklık ya da bakiye dönem içinde toplanmaz; ortalaması alınır."""
+    return "ortalama" if is_averaged_name(column) else "toplam"
+
+
+def measure_options(frame: pd.DataFrame) -> list[tuple[str, Aggregation]]:
+    """Arayüzde sunulan ölçüler: önce ölçünün doğal özeti; toplanabilen ölçülerde ortalama da seçilebilir."""
+    options: list[tuple[str, Aggregation]] = []
+    for column in value_columns(frame):
+        natural = default_aggregation(column)
+        options.append((column, natural))
+        if natural == "toplam":
+            options.append((column, "ortalama"))
+    return options
+
+
+def measure_label(column: str | None, aggregation: Aggregation | None = None) -> str:
+    if column is None:
+        return "Kayıt sayısı"
+    return f"{column} {'ortalaması' if (aggregation or default_aggregation(column)) == 'ortalama' else 'toplamı'}"
+
+
+def _main_measure(frame: pd.DataFrame) -> str | None:
+    columns = value_columns(frame)
+    return next((column for column in columns if has_token(column, _MAIN_MEASURES)), columns[0] if columns else None)
+
+
+def _is_regular(series: pd.Series) -> bool:
+    """Her dönemde neredeyse aynı sayıda kayıt var mı? (kenar dönemler hariç)"""
+    inner = series.iloc[1:-1]
+    return bool(len(inner) and inner.mean() > 0 and inner.std(ddof=0) / inner.mean() < REGULAR_VARIATION)
 
 
 def _period_start(dates: pd.Series, spec: _Spec) -> pd.Series:
@@ -244,7 +295,14 @@ class TimeSeriesEngine:
         date_column: str | None = None,
         value_column: str | None = None,
         frequency: FrequencyCode | Literal["auto"] = "auto",
+        aggregation: Aggregation | None = None,
+        auto_measure: bool = False,
     ) -> TimeSeriesResult:
+        """`value_column` verilmezse kayıt sayısı incelenir.
+
+        `auto_measure`: kayıtlar düzenli aralıklarla tutulmuşsa (sensör ölçümü, aylık özet tablo) kayıt sayısı
+        hiçbir şey anlatmaz; bu durumda tablodaki ana ölçü incelenir ve gerekçesi not edilir.
+        """
         if not isinstance(frame, pd.DataFrame) or frame.empty:
             raise ValueError("Zaman serisi analizi için boş olmayan bir pandas DataFrame gereklidir.")
         if date_column is None:
@@ -258,6 +316,7 @@ class TimeSeriesEngine:
             value_column not in frame.columns or not pd.api.types.is_numeric_dtype(frame[value_column])
         ):
             raise ValueError(f"'{value_column}' sayısal bir ölçü sütunu değil.")
+        aggregation = None if value_column is None else aggregation or default_aggregation(value_column)
         if frequency != "auto" and frequency not in _SPECS:
             raise ValueError(f"Desteklenmeyen frekans: {frequency}")
 
@@ -269,27 +328,43 @@ class TimeSeriesEngine:
         if value_column is not None:
             missing = int(events["value"].isna().sum())
             if missing:
-                notes.append(f"'{value_column}' değeri boş olan {integer_tr(missing)} kayıt toplama katılmadı.")
+                notes.append(
+                    f"'{value_column}' değeri boş olan {integer_tr(missing)} kayıt "
+                    f"{'ortalamaya' if aggregation == 'ortalama' else 'toplama'} katılmadı."
+                )
 
         codes = _AUTO_ORDER if frequency == "auto" else (frequency,)
-        built = {code: self._build(events, _SPECS[code]) for code in codes}
+        built = {code: self._build(events, _SPECS[code], aggregation) for code in codes}
         chosen, seasonal = self._choose(built)
         spec, data = _SPECS[chosen], built[chosen]
+        if auto_measure and value_column is None and _is_regular(data.series):
+            measure = _main_measure(frame)
+            if measure is not None:
+                result = self.analyze(frame, date_column, measure, frequency)
+                result.summary.notes.insert(0, (
+                    f"Kayıtlar düzenli aralıklarla tutulduğu için ({spec.locative} yaklaşık "
+                    f"{decimal_tr(float(data.series.mean()), 0)} kayıt) kayıt sayısı bilgi taşımıyor; onun yerine "
+                    f"“{result.summary.value_label}” incelendi. Başka bir ölçü Zaman Serisi sayfasında seçilebilir."
+                ))
+                return result
         if data.zero_share > MAX_ZERO_SHARE:
             notes.append(
                 f"Seri seyrek: {spec.unit} dönemlerinin %{decimal_tr(data.zero_share * 100)} kadarında hiç kayıt yok; "
                 "daha kaba bir frekans daha güvenilir sonuç verir."
             )
-        value_label = "Kayıt sayısı" if value_column is None else f"{value_column} toplamı"
-        return self._analyze_series(data, spec, seasonal, date_column, value_column, value_label, notes)
+        return self._analyze_series(data, spec, seasonal, date_column, value_column, aggregation, notes)
 
     # -- Seri kurulumu --
 
     @staticmethod
-    def _build(events: pd.DataFrame, spec: _Spec) -> _Built:
+    def _build(events: pd.DataFrame, spec: _Spec, aggregation: Aggregation | None = None) -> _Built:
+        averaged = aggregation == "ortalama"
+        if averaged:
+            events = events.dropna(subset=["value"])
         keys = _period_start(events["date"], spec)
+        # Ortalamada kapsam (seyrek, eksik kenar) değerin büyüklüğünden değil kayıt sayısından okunur.
         grouped = (
-            keys.value_counts() if "value" not in events
+            keys.value_counts() if "value" not in events or averaged
             else events["value"].groupby(keys).sum(min_count=1).dropna()
         ).sort_index()
         if grouped.empty:
@@ -299,7 +374,9 @@ class TimeSeriesEngine:
         series.index.name = None
 
         start, end = 0, len(series)
-        if spec.code != "D" and len(series) > 2:
+        # Dönem başına tek tarih yazılmışsa (aylık özet tabloda her ayın 1'i) tarih dönemin etiketidir; kapsam ölçülmez.
+        labelled = events["date"].dt.normalize().groupby(keys).nunique().median() <= 1
+        if spec.code != "D" and len(series) > 2 and not labelled:
             # Her dönem kendi sınırlarıyla ölçülür: Şubat 28 gün, Ocak 31 gün.
             first, last = events["date"].min(), events["date"].max()
             step = to_offset(spec.pandas_freq)
@@ -336,13 +413,17 @@ class TimeSeriesEngine:
                 censored += 1
         final = series.iloc[start:end]
         gaps = int((~final.index.isin(grouped.index)).sum())
+        empty_share = float((final == 0).mean()) if len(final) else 1.0
+        if averaged:
+            # Kaydı olmayan dönemin ortalaması 0 değildir; komşu dönemlerden doğrusal ara değer alınır.
+            final = events["value"].groupby(keys).mean().reindex(final.index).astype(float).interpolate()
         return _Built(
             series=final,
             leading_removed=start,
             trailing_removed=len(series) - end - censored,
             censored=censored,
             gaps=gaps,
-            zero_share=float((final == 0).mean()) if len(final) else 1.0,
+            zero_share=empty_share,
         )
 
     @staticmethod
@@ -367,11 +448,13 @@ class TimeSeriesEngine:
 
     def _analyze_series(
         self, data: _Built, spec: _Spec, seasonal: bool, date_column: str,
-        value_column: str | None, value_label: str, notes: list[str],
+        value_column: str | None, aggregation: Aggregation | None, notes: list[str],
     ) -> TimeSeriesResult:
         y = data.series
         n = len(y)
         period = spec.season if seasonal else None
+        averaged = aggregation == "ortalama"
+        value_label = measure_label(value_column, aggregation)
 
         if data.leading_removed or data.trailing_removed:
             notes.insert(0, (
@@ -387,41 +470,48 @@ class TimeSeriesEngine:
                 "tahmin iyimser kalır; kaynağı doğrulanmalı."
             )
         if data.gaps:
-            notes.append(f"Hiç kaydı olmayan {data.gaps} {spec.unit} 0 olarak sayıldı.")
+            notes.append(
+                f"Hiç kaydı olmayan {data.gaps} {spec.unit} "
+                + ("komşu dönemlerin arasına düşen değerle dolduruldu." if averaged else "0 olarak sayıldı.")
+            )
 
-        trend, seasonal_component, residual, strength = self._decompose(y, period)
-        anomalies = self._anomalies(y, residual, spec)
+        structure = decompose(y.to_numpy(), period)
+        trend = pd.Series(structure.trend, index=y.index)
+        seasonal_component = pd.Series(structure.seasonal, index=y.index) if structure.is_seasonal else None
+        anomalies = self._anomalies(y, structure, spec, counts=value_column is None)
 
         horizon = spec.horizon
         min_train = 2 * period if period else _MIN_TRAIN_NON_SEASONAL
         folds = max(0, min(BACKTEST_FOLDS, (n - min_train) // horizon))
         model_errors: list[np.ndarray] = []
-        baseline_errors: list[np.ndarray] = []
+        baseline_errors: dict[str, list[np.ndarray]] = {}
         model_name = ""
         for fold in range(folds):
             cut = n - (folds - fold) * horizon
             train, test = y.iloc[:cut].to_numpy(), y.iloc[cut:cut + horizon].to_numpy()
             fitted, model_name = self._fit(train, period)
-            model_errors.append(np.abs(np.asarray(fitted.forecast(horizon), dtype=float) - test))
-            baseline_errors.append(np.abs(self._baseline(train, period, horizon) - test))
+            model_errors.append(np.abs(fitted.forecast(horizon) - test))
+            for name, values in self._baselines(train, period, horizon, spec).items():
+                baseline_errors.setdefault(name, []).append(np.abs(values - test))
 
         final_fit, model_name = self._fit(y.to_numpy(), period)
-        prediction = final_fit.get_prediction(start=n, end=n + horizon - 1).summary_frame(alpha=1 - INTERVAL)
         forecast_index = pd.date_range(y.index[-1], periods=horizon + 1, freq=spec.pandas_freq)[1:]
-        mean = prediction["mean"].to_numpy(dtype=float)
-        lower = prediction["pi_lower"].to_numpy(dtype=float)
-        upper = prediction["pi_upper"].to_numpy(dtype=float)
-        if y.min() >= 0 and ((mean < 0).any() or (lower < 0).any()):
+        mean = final_fit.forecast(horizon)
+        lower, upper = final_fit.interval(horizon, INTERVAL)
+        bounded = y.min() >= 0 and (not averaged or is_nonnegative_name(value_column))  # sıcaklık sıfırın altına inebilir
+        if bounded and ((mean < 0).any() or (lower < 0).any()):
             mean, lower, upper = np.clip(mean, 0, None), np.clip(lower, 0, None), np.clip(upper, 0, None)
             notes.append("Negatif olamayan seride tahmin ve alt aralık sıfırda kesildi.")
 
         model_mae = float(np.concatenate(model_errors).mean()) if model_errors else None
-        baseline_mae = float(np.concatenate(baseline_errors).mean()) if baseline_errors else None
+        # Model, basit yöntemlerin en iyisiyle karşılaştırılır; zayıf bir rakibi geçmek başarı sayılmaz.
+        averages = {name: float(np.concatenate(errors).mean()) for name, errors in baseline_errors.items()}
+        baseline_name = min(averages, key=averages.__getitem__) if averages else (spec.baseline if period else _NAIVE)
+        baseline_mae = averages.get(baseline_name)
         skill = None
         if model_mae is not None and baseline_mae is not None:
             skill = 1 - model_mae / baseline_mae if baseline_mae > 0 else (0.0 if model_mae == 0 else -1.0)
         beats = skill is not None and skill >= SKILL_THRESHOLD
-        baseline_name = spec.baseline if period else _NAIVE
 
         window = min(spec.level_window, max(1, n // 4))
         first_level, last_level = float(y.iloc[:window].mean()), float(y.iloc[-window:].mean())
@@ -430,6 +520,7 @@ class TimeSeriesEngine:
         summary = TimeSeriesSummary(
             date_column=date_column,
             value_column=value_column,
+            aggregation=aggregation,
             value_label=value_label,
             frequency=spec.code,
             frequency_label=spec.label,
@@ -438,7 +529,7 @@ class TimeSeriesEngine:
             end=y.index[-1].date().isoformat(),
             periods=n,
             seasonal_period=period,
-            seasonality_strength=None if strength is None else round(strength, 4),
+            seasonality_strength=None if structure.strength is None else round(structure.strength, 4),
             level_change=None if level_change is None else round(level_change, 4),
             model_name=model_name,
             baseline_name=baseline_name,
@@ -449,12 +540,14 @@ class TimeSeriesEngine:
             skill=None if skill is None else round(skill, 4),
             beats_baseline=beats,
             forecast_total=float(mean.sum()),
-            trend_text=self._trend_text(value_label, spec, window, first_level, last_level, level_change),
-            seasonality_text=self._seasonality_text(spec, n, period, strength, seasonal_component),
+            trend_text=self._trend_text(value_label, spec, window, first_level, last_level, level_change, averaged),
+            seasonality_text=self._seasonality_text(spec, n, period, structure.strength, seasonal_component),
             verdict=self._verdict(spec, folds, horizon, baseline_name, model_mae, baseline_mae, skill, beats),
             forecast_text=(
-                f"Önümüzdeki {horizon} {spec.unit} için beklenen toplam {decimal_tr(float(mean.sum()))} "
-                f"({spec.locative} ortalama {decimal_tr(float(mean.mean()))}); her {spec.unit} için "
+                f"Önümüzdeki {horizon} {spec.unit} için beklenen "
+                + (f"ortalama değer {_amount(float(mean.mean()))}" if averaged else
+                   f"toplam {_amount(float(mean.sum()))} ({spec.locative} ortalama {_amount(float(mean.mean()))})")
+                + f"; her {spec.unit} için "
                 f"%{decimal_tr(INTERVAL * 100, 0)} tahmin aralığı grafikte gölgeli alanla gösterildi."
             ),
             notes=notes,
@@ -471,44 +564,24 @@ class TimeSeriesEngine:
         return TimeSeriesResult(summary=summary, forecast_figure=figure, seasonal_figure=seasonal_figure)
 
     @staticmethod
-    def _decompose(
-        y: pd.Series, period: int | None
-    ) -> tuple[pd.Series, pd.Series | None, pd.Series, float | None]:
-        if period:
-            from statsmodels.tsa.seasonal import STL
-
-            result = STL(y.to_numpy(), period=period, robust=True).fit()
-            trend = pd.Series(result.trend, index=y.index)
-            seasonal = pd.Series(result.seasonal, index=y.index)
-            residual = pd.Series(result.resid, index=y.index)
-            # Güç, olağan dışı dönemler hariç ölçülür: tek bir kampanya günü artık varyansını şişirip
-            # gerçek haftalık/yıllık döngüyü görünmez kılmasın.
-            resid = result.resid
-            center = float(np.median(resid))
-            scale = float(np.median(np.abs(resid - center))) * 1.4826
-            typical = np.abs(resid - center) < ANOMALY_Z * scale if scale > 0 else np.ones(len(resid), dtype=bool)
-            denominator = float(np.var(result.seasonal[typical] + resid[typical]))
-            strength = max(0.0, 1 - float(np.var(resid[typical])) / denominator) if denominator > 0 else 0.0
-            return trend, seasonal, residual, strength
-        window = 5 if len(y) >= 10 else 3
-        trend = y.rolling(window, center=True, min_periods=1).mean()
-        residual = y - y.rolling(window, center=True, min_periods=1).median()
-        return trend, None, residual, None
-
-    @staticmethod
-    def _anomalies(y: pd.Series, residual: pd.Series, spec: _Spec) -> list[TimeSeriesAnomaly]:
-        center = float(residual.median())
-        scale = float((residual - center).abs().median()) * 1.4826
-        if not scale > 0:
+    def _anomalies(y: pd.Series, structure: Structure, spec: _Spec, counts: bool) -> list[TimeSeriesAnomaly]:
+        if not structure.scale > 0:
             return []
-        z = (residual - center) / scale
-        flagged = z[z.abs() >= ANOMALY_Z].abs().sort_values(ascending=False).head(MAX_ANOMALIES)
+        z = pd.Series(structure.residual / structure.scale, index=y.index)
+        expected = pd.Series(y.to_numpy() - structure.residual, index=y.index)
+        unusual = z.abs() >= ANOMALY_Z
+        if counts:
+            # Küçük sayımlar sağa çarpıktır: günde ortalama 5 kayıt varken 15 kayıt rastlantıyla da görülür. Karekök
+            # ölçeğinde (Anscombe) sayımın standart sapması yaklaşık 1'dir; sapma orada da büyük olmalı.
+            distance = 2 * (np.sqrt(y + 0.375) - np.sqrt(expected.clip(lower=0) + 0.375))
+            unusual &= distance.abs() >= ANOMALY_Z
+        flagged = z[unusual].abs().sort_values(ascending=False).head(MAX_ANOMALIES)
         return [
             TimeSeriesAnomaly(
                 date=stamp.date().isoformat(),
                 label=format_period(stamp, spec.code),
                 observed=float(y[stamp]),
-                expected=float(y[stamp] - residual[stamp]),
+                expected=float(expected[stamp]),
                 z=round(float(z[stamp]), 2),
                 direction="yüksek" if z[stamp] > 0 else "düşük",
             )
@@ -516,36 +589,31 @@ class TimeSeriesEngine:
         ]
 
     @staticmethod
-    def _fit(values: np.ndarray, period: int | None) -> tuple[Any, str]:
+    def _fit(values: np.ndarray, period: int | None) -> tuple[ETSFit, str]:
         """Aday ETS modellerinden AICc'si en düşük olanı seçer (yalnızca verilen eğitim verisiyle).
 
-        Adaylar: sönümlü trend, doğrusal trend, trendsiz. Kurulamayan aday loglanır ve atlanır;
-        seçimin geriye dönük test penceresine bakmaması, değerlendirmeyi iyimser yapmaz.
+        Adaylar: sönümlü trend, doğrusal trend, trendsiz. Eğitim verisinde döngü rastgele dalgalanmadan ayırt
+        edilemiyorsa mevsimsel bileşen kurulmaz. Kurulamayan aday loglanır ve atlanır; seçimin geriye dönük
+        test penceresine bakmaması, değerlendirmeyi iyimser yapmaz.
         """
-        from statsmodels.tsa.exponential_smoothing.ets import ETSModel
-
+        if period and not decompose(values, period).is_seasonal:
+            period = None
         season_text = f", {period} dönemlik mevsimsellik" if period else ""
         candidates = (
-            ({"trend": "add", "damped_trend": True}, f"ETS (toplamsal, sönümlü trend{season_text})"),
-            ({"trend": "add", "damped_trend": False}, f"ETS (toplamsal, doğrusal trend{season_text})"),
-            ({"trend": None}, f"ETS (toplamsal, trendsiz{season_text})"),
+            ({"trend": True, "damped": True}, f"ETS (toplamsal, sönümlü trend{season_text})"),
+            ({"trend": True, "damped": False}, f"ETS (toplamsal, doğrusal trend{season_text})"),
+            ({"trend": False}, f"ETS (toplamsal, trendsiz{season_text})"),
         )
-        best: tuple[float, Any, str] | None = None
+        best: tuple[float, ETSFit, str] | None = None
         last_error: Exception | None = None
         for options, name in candidates:
             try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    # statsmodels 0.15: numpy girdide get_prediction çöküyor; tamsayı indeksli seri veriyoruz.
-                    fitted = ETSModel(
-                        pd.Series(values.astype(float)), error="add", seasonal="add" if period else None,
-                        seasonal_periods=period, **options,
-                    ).fit(disp=False)
-            except (ValueError, np.linalg.LinAlgError, RuntimeError) as exc:
+                fitted = fit_ets(values, period=period, **options)
+            except (ValueError, np.linalg.LinAlgError) as exc:
                 logger.warning("%s kurulamadı (%s: %s); bu aday atlandı.", name, type(exc).__name__, exc)
                 last_error = exc
                 continue
-            score = float(fitted.aicc) if np.isfinite(fitted.aicc) else float(fitted.aic)
+            score = fitted.aicc if np.isfinite(fitted.aicc) else fitted.aic
             if best is None or score < best[0]:
                 best = (score, fitted, name)
         if best is None:
@@ -553,45 +621,57 @@ class TimeSeriesEngine:
         return best[1], best[2]
 
     @staticmethod
-    def _baseline(train: np.ndarray, period: int | None, horizon: int) -> np.ndarray:
-        if period:
-            return np.resize(train[-period:], horizon)
-        return np.full(horizon, train[-1], dtype=float)
+    def _baselines(train: np.ndarray, period: int | None, horizon: int, spec: _Spec) -> dict[str, np.ndarray]:
+        """Modelin geçmesi gereken basit tahminler; mevsimsel naif, döngüsü zayıf seride tek başına kolay rakiptir."""
+        window = min(spec.level_window, len(train))
+        simple = {
+            _NAIVE: np.full(horizon, train[-1], dtype=float),
+            f"son {window} {spec.genitive} ortalaması": np.full(horizon, train[-window:].mean(), dtype=float),
+        }
+        return {spec.baseline: np.resize(train[-period:], horizon), **simple} if period else simple
 
     # -- Metinler --
 
     @staticmethod
     def _trend_text(
-        label: str, spec: _Spec, window: int, first: float, last: float, change: float | None
+        label: str, spec: _Spec, window: int, first: float, last: float, change: float | None, averaged: bool,
     ) -> str:
         base = (
-            f"{label}, ilk {window} {spec.genitive} ortalamasında {spec.locative} {decimal_tr(first)} iken "
-            f"son {window} {spec.genitive} ortalamasında {decimal_tr(last)}"
+            f"{label}, ilk {window} {spec.genitive} ortalamasında "
+            f"{'' if averaged else spec.locative + ' '}{_amount(first)} iken "
+            f"son {window} {spec.genitive} ortalamasında {_amount(last)}"
         )
         if change is None:
             return base + "."
         if abs(change) < 0.05:
-            return f"{base}; seviye yatay seyretti (%{decimal_tr(change * 100)} değişim)."
+            return f"{base}; seviye yatay seyretti ({percent_tr(change)} değişim)."
         return f"{base}; %{decimal_tr(abs(change) * 100)} {'arttı' if change > 0 else 'azaldı'}."
 
     @staticmethod
     def _seasonality_text(
         spec: _Spec, n: int, period: int | None, strength: float | None, seasonal: pd.Series | None
     ) -> str:
-        if not period or seasonal is None or strength is None:
+        if not period or strength is None:
             needed = 2 * spec.season + spec.horizon
             return (
                 f"{spec.cycle} döngüyü ölçmek için en az {needed} {spec.unit} gerekir; seride {n} {spec.unit} var, "
                 "mevsimsellik incelenmedi."
             )
-        if strength < 0.3:
-            return f"Belirgin bir {spec.cycle.lower()} döngü yok (mevsimsellik gücü {decimal_tr(strength, 2)})."
+        if seasonal is None:
+            return (
+                f"Belirgin bir {spec.cycle.lower()} döngü yok: {spec.slots} arasındaki fark rastgele dalgalanmadan "
+                f"ayırt edilemiyor (mevsimsellik gücü {decimal_tr(strength, 2)})."
+            )
         profile = TimeSeriesEngine._profile(seasonal, spec)
-        word = "güçlü" if strength >= 0.6 else "orta düzeyde"
+        word = "güçlü" if strength >= 0.6 else "orta düzeyde" if strength >= 0.3 else "zayıf ama rastgele değil"
+        caution = (
+            f" Yalnızca {decimal_tr(n / period)} döngü gözlendi; kalıcı olduğu yeni verilerle doğrulanmalı."
+            if n / period < _MIN_CYCLES else ""
+        )
         return (
             f"{spec.cycle} döngü {word} (mevsimsellik gücü {decimal_tr(strength, 2)}): en yoğun {spec.slot} "
             f"{profile.idxmax()} (ortalamadan {_signed(float(profile.max()))}), en sakin {spec.slot} "
-            f"{profile.idxmin()} ({_signed(float(profile.min()))})."
+            f"{profile.idxmin()} ({_signed(float(profile.min()))})." + caution
         )
 
     @staticmethod
@@ -602,11 +682,12 @@ class TimeSeriesEngine:
         if not folds or model_mae is None or baseline_mae is None or skill is None:
             return "Geriye dönük test için dönem sayısı yetersiz; tahmin yalnızca kaba bir yön göstergesidir."
         test = f"{folds} × {horizon} {spec.label} geriye dönük testte"
-        errors = f"ortalama mutlak hata: {baseline} {decimal_tr(baseline_mae)}, model {decimal_tr(model_mae)}"
+        errors = f"ortalama mutlak hata: basit yöntem {_amount(baseline_mae)}, model {_amount(model_mae)}"
+        rival = f"en iyi basit yöntemi, “{baseline}” tahminini,"
         if beats:
-            return f"Model, {test} {baseline} tahmini %{decimal_tr(skill * 100)} geçti ({errors})."
+            return f"Model, {test} {rival} %{decimal_tr(skill * 100)} geçti ({errors})."
         return (
-            f"Model, {test} {baseline} tahmini anlamlı biçimde geçemedi ({errors}). "
+            f"Model, {test} {rival} anlamlı biçimde geçemedi ({errors}). "
             "Tahminler planlamada yalnızca kaba bir yön göstergesi olarak kullanılmalı."
         )
 

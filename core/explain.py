@@ -16,7 +16,7 @@ import plotly.express as px
 from pydantic import BaseModel, Field
 
 from core.automl import AutoMLResult
-from core.formatting import decimal_tr, localize_figure
+from core.formatting import decimal_tr, localize_figure, short_tr
 
 _GRID_POINTS = 20
 _MAX_CATEGORIES = 12
@@ -63,11 +63,13 @@ class ModelExplanation:
 
 
 def _num(value: float) -> str:
-    return decimal_tr(float(value), 2)
+    return short_tr(value)
 
 
 def _is_suspect(column: str, suspects: list[str]) -> bool:
-    return any(column == name or column.startswith(f"{name}_") or f" {name} " in f" {column} " for name in suspects)
+    # Tarih türevleri "teslim_tarihi (ay)", "teslim_tarihi − sipariş_tarihi (gün)" biçimindedir; ad tam kelime
+    # olarak aranır, yoksa "teslim" şüphesi "teslim_adresi" sütununa da yapışır.
+    return any(f" {name} " in f" {column} " for name in suspects)
 
 
 def _ranked_features(automl: AutoMLResult) -> list[str]:
@@ -253,4 +255,4 @@ class ModelExplainer:
                 text=f"Tahmin: “{best}” (olasılık %{decimal_tr(float(chance) * 100)}).",
             )
         value = float(automl.model.predict(row)[0])
-        return WhatIfPrediction(value=value, text=f"Tahmin edilen {automl.target or 'değer'}: {_num(value)}.")
+        return WhatIfPrediction(value=value, text=f"Tahmin edilen {automl.target or 'değer'}: {decimal_tr(value, 2)}.")

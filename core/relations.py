@@ -20,7 +20,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from pydantic import BaseModel, Field
 
-from core.columns import is_identifier_name, is_text_series, name_tokens
+from core.columns import is_identifier_name, is_key_like, is_text_series, name_tokens
 from core.formatting import decimal_tr, integer_tr
 from core.health import is_nonnegative_name
 from core.ingestion import read_local_csv
@@ -104,18 +104,6 @@ def load_tables(paths: list[Path]) -> dict[str, pd.DataFrame]:
     return {short_name(path): read_local_csv(path) for path in paths}
 
 
-def _key_like(series: pd.Series) -> bool:
-    """Anahtar olabilecek tip: metin veya tam sayı; tarih, ondalıklı sayı ve mantıksal değer değil."""
-    if pd.api.types.is_datetime64_any_dtype(series) or pd.api.types.is_bool_dtype(series):
-        return False
-    if pd.api.types.is_integer_dtype(series) or is_text_series(series):
-        return True
-    if pd.api.types.is_float_dtype(series):
-        values = series.dropna()
-        return bool(len(values)) and bool((values % 1 == 0).all())
-    return False
-
-
 def _distinct(series: pd.Series) -> set[str]:
     values = series.dropna()
     if pd.api.types.is_float_dtype(values):
@@ -150,7 +138,7 @@ class RelationFinder:
             TableInfo(
                 name=name, rows=len(frame), columns=frame.shape[1],
                 unique_keys=[str(column) for column in frame.columns
-                             if _key_like(frame[column]) and frame[column].nunique() >= MIN_DISTINCT
+                             if is_key_like(frame[column]) and frame[column].nunique() >= MIN_DISTINCT
                              and _is_unique(frame[column])],
             )
             for name, frame in tables.items()
@@ -171,10 +159,10 @@ class RelationFinder:
             for right_table in names[i + 1:]:
                 left_frame, right_frame = tables[left_table], tables[right_table]
                 for left_column in map(str, left_frame.columns):
-                    if not _key_like(left_frame[left_column]):
+                    if not is_key_like(left_frame[left_column]):
                         continue
                     for right_column in map(str, right_frame.columns):
-                        if not _key_like(right_frame[right_column]) or not _name_affinity(left_column, right_column):
+                        if not is_key_like(right_frame[right_column]) or not _name_affinity(left_column, right_column):
                             continue
                         left_values = distinct(left_table, left_column)
                         right_values = distinct(right_table, right_column)

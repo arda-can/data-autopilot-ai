@@ -20,7 +20,9 @@ from pydantic import BaseModel, Field
 
 from core.autopilot import AutopilotResult
 from core.health import LOG_METHOD, OutlierFinding
-from core.formatting import decimal_tr, integer_tr, localize_figure
+from core.formatting import (
+    PROBLEM_LABELS, decimal_tr, integer_tr, localize_figure, metric_label, percent_tr, short_tr,
+)
 from core.timeseries import TimeSeriesSummary, format_period
 from core.customers import CustomerSummary
 from core.drift import DriftReport
@@ -31,8 +33,6 @@ from core.executor import RejectedAction
 from core.explain import PDP_NOTE, ModelExplanation, PartialDependence
 from core.planner import PlanOrigin
 from core.relations import JoinLog
-
-_PROBLEM_TYPES = {"Classification": "Sınıflandırma", "Regression": "Regresyon"}
 
 
 # --- Rapor modeli ----------------------------------------------------------------------------
@@ -135,7 +135,7 @@ def _num(value: float) -> str:
 
 
 def _pct(ratio: float) -> str:
-    return f"%{_dec(ratio * 100)}"
+    return percent_tr(ratio)
 
 
 def _cell(value: Any) -> str:
@@ -159,7 +159,7 @@ def _model_summary(result: AutopilotResult) -> ReportModelSummary | None:
     top = importance[importance["Importance"] > 0].head(8)
     return ReportModelSummary(
         target=result.suggested_target,
-        problem_type=_PROBLEM_TYPES.get(automl.problem_type, automl.problem_type),
+        problem_type=PROBLEM_LABELS.get(automl.problem_type, automl.problem_type),
         best_model=automl.best_model,
         metric=automl.metric,
         baseline_score=automl.baseline_score,
@@ -238,7 +238,8 @@ def build_report(
     if customers is not None and customers.segments:
         top = max(customers.segments, key=lambda item: item.revenue_share)
         headline.append(
-            f"{_int(customers.customers)} müşterinin {_pct(customers.repeat_customer_share)}'i birden fazla işlem yaptı; "
+            f"{_int(customers.customers)} müşteri var; birden fazla işlem yapanların payı "
+            f"{_pct(customers.repeat_customer_share)}, "
             f"gelirin en büyük payı ({_pct(top.revenue_share)}) “{top.segment}” segmentinde."
         )
     timeseries = result.timeseries.summary if result.timeseries is not None else None
@@ -284,7 +285,7 @@ def build_report(
             segment = next((item for item in customers.segments if item.segment == name), None)
             if segment is not None and segment.revenue_share >= 0.05:
                 recommendations.append(
-                    f"“{name}” segmentinde {_int(segment.customers)} müşteri gelirin {_pct(segment.revenue_share)}'ini "
+                    f"“{name}” segmentinde {_int(segment.customers)} müşteri gelirin {_pct(segment.revenue_share)} kadarını "
                     f"oluşturuyor (ortalama {_dec(segment.recency_days, 0)} gündür işlem yok). {segment.action}"
                 )
     if before.mükerrer_satır_sayısı:
@@ -330,7 +331,7 @@ def build_report(
         )
     if timeseries is not None and not timeseries.beats_baseline:
         recommendations.append(
-            "Zaman serisi tahmini naif yöntemi anlamlı biçimde geçemedi; planlamada yalnızca kaba yön göstergesi "
+            "Zaman serisi tahmini basit yöntemleri anlamlı biçimde geçemedi; planlamada yalnızca kaba yön göstergesi "
             "olarak kullanılmalı."
         )
     if model and model.leakage_warnings:
@@ -505,9 +506,9 @@ def _tables(report: ExecutiveReport) -> dict[str, tuple[list[str], list[list[str
         tables["root_groups"] = (
             ["Grup", "Referans", "Güncel", "Katkı", "Değişimdeki pay", "Beklenen pay"],
             [[item.group,
-              "—" if item.reference_value is None else _num(round(item.reference_value, 3)),
-              "—" if item.current_value is None else _num(round(item.current_value, 3)),
-              _num(round(item.contribution, 3)), _pct(item.share_of_change),
+              "—" if item.reference_value is None else short_tr(item.reference_value),
+              "—" if item.current_value is None else short_tr(item.current_value),
+              short_tr(round(item.contribution, 3)), _pct(item.share_of_change),
               _pct(item.expected / cause.change) if cause.change else "—"]
              for item in cause.dimensions[0].groups[:10]],
         )
@@ -541,7 +542,7 @@ def _tables(report: ExecutiveReport) -> dict[str, tuple[list[str], list[list[str
         changed = [item for item in report.drift.columns if item.status != "yeşil"] or report.drift.columns[:5]
         tables["drift"] = (
             ["Durum", "Sütun", "Tür", "PSI", "Açıklama"],
-            [[item.status, item.column, item.kind, _dec(item.psi, 3), item.explanation] for item in changed[:15]],
+            [[item.status, item.column, item.kind, "—" if item.psi is None else _dec(item.psi, 3), item.explanation] for item in changed[:15]],
         )
     if report.join_logs:
         tables["joins"] = (
@@ -555,7 +556,7 @@ def _tables(report: ExecutiveReport) -> dict[str, tuple[list[str], list[list[str
         )
     if report.model and report.model.leaderboard:
         headers = list(report.model.leaderboard[0])
-        tables["leaderboard"] = (headers, [[_cell(row[key]) for key in headers] for row in report.model.leaderboard])
+        tables["leaderboard"] = ([metric_label(key) for key in headers], [[_cell(row[key]) for key in headers] for row in report.model.leaderboard])
     return tables
 
 
@@ -835,6 +836,17 @@ def _font_candidates() -> list[tuple[Path, Path]]:
     ]
 
 
+def _fit_text(text: str, font: str, size: float, width: float) -> str:
+    """Metni verilen genişliğe sığdırır; kısaltılan metin "…" ile biter."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    if stringWidth(text, font, size) <= width:
+        return text
+    while text and stringWidth(text + "…", font, size) > width:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
 def _ascii_safe(text: str) -> str:
     """Türkçe glifli font bulunamazsa: yerleşik PDF fontunun basabildiği karakterlere indirger."""
     return text.translate(_ASCII_FALLBACK).encode("latin-1", "replace").decode("latin-1")
@@ -883,6 +895,7 @@ def render_pdf(
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
+    from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.platypus import Image, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     regular, bold, safe = _pdf_fonts()
@@ -1033,9 +1046,12 @@ def render_pdf(
             height = 22 + 16 * len(features)
             drawing = Drawing(content_width, height)
             chart = HorizontalBarChart()
-            chart.x, chart.y, chart.width, chart.height = 170, 14, content_width - 200, height - 20
+            names = [_fit_text(safe(feature.name), regular, 8, content_width * 0.45) for feature in features]
+            label_width = max(stringWidth(name, regular, 8) for name in names) + 12
+            chart.x, chart.y = label_width, 14
+            chart.width, chart.height = content_width - label_width - 20, height - 20
             chart.data = [[feature.importance for feature in features]]
-            chart.categoryAxis.categoryNames = [safe(feature.name[:32]) for feature in features]
+            chart.categoryAxis.categoryNames = names
             chart.categoryAxis.labels.fontName = regular
             chart.categoryAxis.labels.fontSize = 8
             chart.categoryAxis.labels.boxAnchor = "e"
@@ -1049,7 +1065,8 @@ def render_pdf(
             chart.bars[0].fillColor = accent
             chart.bars[0].strokeColor = None
             drawing.add(chart)
-            story += [para("Özellik önemi (test verisinde permütasyon etkisi)", h3), drawing]
+            # Başlık, çizimden ayrılıp sayfa sonunda tek başına kalmasın.
+            story.append(KeepTogether([para("Özellik önemi (test verisinde permütasyon etkisi)", h3), drawing]))
         if _evaluation_text(model):
             story.append(para(_evaluation_text(model), note))
         story.append(para(

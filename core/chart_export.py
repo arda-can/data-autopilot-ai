@@ -91,7 +91,11 @@ def _matplotlib_png(figure: Any) -> bytes:
             kind = trace.type
             if kind == "heatmap":
                 z = np.asarray(trace.z, dtype=float)
-                image = axis.imshow(z, cmap="viridis", aspect="auto")
+                scale = figure.layout.coloraxis
+                # Sıfırı ortada olan ölçek (korelasyon) yedek çizimde de iki yönlü kalır.
+                signed = scale.cmin is not None and scale.cmax is not None and scale.cmin == -scale.cmax
+                image = axis.imshow(z, aspect="auto", cmap="RdBu_r" if signed else "viridis",
+                                    vmin=scale.cmin if signed else None, vmax=scale.cmax if signed else None)
                 x_labels = trace.x if trace.x is not None else range(z.shape[1])
                 y_labels = trace.y if trace.y is not None else range(z.shape[0])
                 axis.set_xticks(range(z.shape[1]), [str(item) for item in x_labels], rotation=35, ha="right")

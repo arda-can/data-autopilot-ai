@@ -209,3 +209,29 @@ def test_log_scale_iqr_flags_only_the_upper_tail() -> None:
     report = build_report(AutopilotEngine().run_full_autopilot(frame), "test.csv")
     advice = next(item for item in report.recommendations if "payment_value" in item and "uç değer" in item)
     assert "en büyük değer" in advice and "en küçük değer" not in advice
+
+
+def test_long_feature_names_end_with_an_ellipsis() -> None:
+    """Regresyon: PDF'te özellik adları 32. karakterde işaretsiz kesiliyordu ("teslim_tarihi − sipariş_tarihi (")."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    from core.report import _fit_text
+
+    assert _fit_text("teslim_tarihi (ay)", "Helvetica", 8, 200) == "teslim_tarihi (ay)"
+    short = _fit_text("çok_uzun_bir_özellik_adı_" * 5, "Helvetica", 8, 120)
+    assert short.endswith("…") and stringWidth(short, "Helvetica", 8) <= 120
+
+
+def test_root_cause_groups_keep_readable_decimals(dirty_result: AutopilotResult) -> None:
+    """Regresyon: 1–5 arası puanda katkı tablosu "4,3 → 4,3, katkı 0,0" gösteriyor, düşüş okunmuyordu."""
+    from core.report import _tables
+    from core.rootcause import MetricSpec, RootCauseAnalyzer
+
+    reference = pd.DataFrame({"puan": [4.31] * 100, "şehir": ["Ankara"] * 50 + ["Bursa"] * 50})
+    current = pd.DataFrame({"puan": [4.11] * 50 + [4.31] * 50, "şehir": ["Ankara"] * 50 + ["Bursa"] * 50})
+    cause = RootCauseAnalyzer().analyze(
+        reference, current, "önce", "sonra", MetricSpec(kind="ortalama", column="puan"), ["şehir"],
+    ).report
+    report = build_report(dirty_result, "puanlar.csv", root_cause=cause)
+    rows = _tables(report)["root_groups"][1]
+    assert rows[0][:4] == ["Ankara", "4,31", "4,11", "-0,1"]

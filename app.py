@@ -9,9 +9,11 @@ from __future__ import annotations
 import streamlit as st
 
 from core.demo_data import DEMO_FILENAME, write_demo_data
+from core.formatting import escape_markdown
 from core.ingestion import (
     content_signature,
     data_directory,
+    excel_sheets,
     generate_sample_dirty_data,
     list_local_csv_files,
     read_local_csv,
@@ -41,6 +43,19 @@ def _load_demo() -> None:
     load_dataset(lambda: read_local_csv(path), f"demo:{path.stat().st_mtime_ns}", path.name)
 
 
+def _reset_source(*names: str) -> None:
+    """Kaynak seçicisini boşaltır (anahtarı değişen widget sıfırdan çizilir).
+
+    Seçili kalan dosya, her yeniden çalıştırmada demo verinin ya da yeni seçilen kaynağın yerine geçerdi.
+    """
+    for name in names:
+        st.session_state[f"{name}_epoch"] = st.session_state.get(f"{name}_epoch", 0) + 1
+
+
+def _source_key(name: str) -> str:
+    return f"{name}_{st.session_state.get(f'{name}_epoch', 0)}"
+
+
 # Paylaşılabilir demo bağlantısı: ?demo=1 ile açılan oturum demo veriyle başlar (yalnızca ilk açılışta).
 if st.query_params.get("demo") == "1" and st.session_state.dataframe is None \
         and not st.session_state.get("demo_autoloaded"):
@@ -57,10 +72,17 @@ with st.sidebar:
     )
     work_mode = st.radio("Çalışma modu", [SINGLE_TABLE, "Çoklu tablo (data/ klasörü)"], key="work_mode")
     files = list_local_csv_files()
-    selected, uploaded = "-- Seçin --", None
+    selected, uploaded, sheet = "-- Seçin --", None, None
     if work_mode == SINGLE_TABLE:
-        selected = st.selectbox("Yerel CSV seçin", ["-- Seçin --", *[p.name for p in files]])
-        uploaded = st.file_uploader("CSV veya Excel (.xlsx) yükleyin", type=["csv", "xlsx"])
+        # Son seçilen kaynak geçerlidir: birini seçmek diğerini boşaltır.
+        selected = st.selectbox("Yerel CSV seçin", ["-- Seçin --", *[p.name for p in files]],
+                                key=_source_key("local_file"), on_change=_reset_source, args=("upload",))
+        uploaded = st.file_uploader("CSV veya Excel (.xlsx) yükleyin", type=["csv", "xlsx"],
+                                    key=_source_key("upload"), on_change=_reset_source, args=("local_file",))
+        sheets = excel_sheets(uploaded, uploaded.name) if uploaded is not None else []
+        if len(sheets) > 1:
+            sheet = st.selectbox("Excel sayfası", sheets, key=f"sheet_{content_signature(uploaded)}",
+                                 help=f"Dosyada veri içeren {len(sheets)} sayfa var; analiz tek sayfayla yapılır.")
     else:
         st.caption("Tablolar arası ilişkiler Genel Bakış sayfasında keşfedilir; onayladığınız plan tek tabloya birleştirilir.")
     if work_mode == SINGLE_TABLE and st.button(
@@ -68,16 +90,19 @@ with st.sidebar:
         help="Sentetik veri: tekrar eden müşteriler, PII sütunları, kural ihlalleri, 2025'te kayma ve bir A/B deneyi.",
     ):
         _load_demo()
+        _reset_source("local_file", "upload")
         st.rerun()
     if work_mode == SINGLE_TABLE and st.button("Örnek Kirli Türkçe Veri Üret ve Yükle", width="stretch"):
         path = generate_sample_dirty_data()
         load_dataset(lambda: read_local_csv(path), f"sample:{path.stat().st_mtime_ns}", path.name)
+        _reset_source("local_file", "upload")
         st.rerun()
 
 if uploaded is not None:
     load_dataset(
         # Önbellek anahtarı içerikten türetilir: aynı ad ve boyutta farklı dosya eski sonuçları göstermez.
-        lambda: read_tabular_file(uploaded, uploaded.name), f"upload:{content_signature(uploaded)}", uploaded.name
+        lambda: read_tabular_file(uploaded, uploaded.name, sheet),
+        f"upload:{content_signature(uploaded)}:{sheet or ''}", uploaded.name,
     )
 elif selected != "-- Seçin --":
     path = next(path for path in files if path.name == selected)
@@ -89,6 +114,6 @@ elif selected != "-- Seçin --":
 st.title("🚀 Data Autopilot AI")
 st.caption("Sıfır tıklamalı, güvenli ve açıklanabilir otonom veri bilimi")
 if st.session_state.get("load_error"):
-    st.error(f"Dosya yüklenemedi: {st.session_state.load_error}")
+    st.error(f"Dosya yüklenemedi: {escape_markdown(st.session_state.load_error)}")
 
 navigation.run()

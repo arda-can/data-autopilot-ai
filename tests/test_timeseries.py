@@ -11,6 +11,8 @@ from core.timeseries import (
     _pick_segment,
     date_columns,
     format_period,
+    measure_label,
+    measure_options,
     value_columns,
 )
 
@@ -126,7 +128,7 @@ def test_short_monthly_series_is_analysed_without_seasonality(orders: pd.DataFra
     assert summary.frequency == "M" and summary.seasonal_period is None
     assert summary.date_column == "order_purchase_timestamp"
     assert "mevsimsellik incelenmedi" in summary.seasonality_text
-    assert summary.baseline_name == "naif (son dönemin değeri)"
+    assert "mevsimsel" not in summary.baseline_name
     assert summary.notes[0].startswith("Analiz Şubat 2017 – Temmuz 2018")
 
 
@@ -281,3 +283,112 @@ def test_partial_last_month_is_still_dropped() -> None:
     days = pd.date_range("2023-01-01", "2023-03-10", freq="D")
     built = TimeSeriesEngine._build(pd.DataFrame({"date": days + pd.Timedelta(hours=12)}), _SPECS["M"])
     assert built.series.index[-1] == pd.Timestamp("2023-02-01") and built.trailing_removed == 1
+
+
+# --- Yanıltıcı bulgu üretmeme ---------------------------------------------------------------------
+
+
+def _measure_log(days: int = 60, per_day: int = 24) -> pd.DataFrame:
+    """Saatlik sensör kaydı: günlük ortalaması 20 °C çevresinde, kayıt sayısı her gün aynı."""
+    stamps = pd.date_range("2025-03-01", periods=days * per_day, freq="h")
+    rng = np.random.default_rng(3)
+    wave = 5 * np.sin(2 * np.pi * stamps.hour.to_numpy() / 24)
+    return pd.DataFrame({"zaman": stamps, "Sıcaklık (°C)": 20 + wave + rng.normal(0, 0.5, len(stamps))})
+
+
+def test_random_dates_are_not_described_as_a_weekly_cycle() -> None:
+    """Regresyon: tarihleri rastgele dağıtılmış ilanlar için "haftalık döngü orta düzeyde: en yoğun gün Pazar" deniyordu."""
+    rng = np.random.default_rng(3)
+    days = pd.Timestamp("2025-01-01") + pd.to_timedelta(rng.integers(0, 300, 1500), unit="D")
+    result = TimeSeriesEngine().analyze(pd.DataFrame({"ilan_tarihi": days}))
+    summary = result.summary
+    assert summary.seasonality_text.startswith("Belirgin bir haftalık döngü yok")
+    assert summary.seasonality_strength < 0.05 and result.seasonal_figure is None
+    assert "mevsimsellik" not in summary.model_name and summary.anomalies == []
+
+
+def test_model_is_compared_with_the_strongest_simple_method() -> None:
+    """Regresyon: rastgele seride mevsimsel naif zayıf rakiptir; onu geçmek modelin öngörüsü varmış gibi yazılıyordu."""
+    rng = np.random.default_rng(5)
+    summary = TimeSeriesEngine().analyze(_events(rng.poisson(20, 300))).summary
+    assert summary.baseline_name == "son 28 günün ortalaması"
+    assert not summary.beats_baseline and "geçemedi" in summary.verdict
+
+
+def test_two_cycles_are_reported_with_a_caution() -> None:
+    months = pd.date_range("2023-01-01", periods=27, freq="MS")
+    counts = 100 + 60 * np.sin(2 * np.pi * np.arange(27) / 12) + np.random.default_rng(2).normal(0, 4, 27)
+    frame = pd.DataFrame({"ay": np.repeat(months, 1), "ciro": counts})
+    summary = TimeSeriesEngine().analyze(frame, value_column="ciro").summary
+    assert summary.seasonal_period == 12 and "Yıllık döngü güçlü" in summary.seasonality_text
+    assert "yeni verilerle doğrulanmalı" in summary.seasonality_text
+
+
+def test_measurements_are_averaged_not_summed() -> None:
+    frame = _measure_log()
+    summary = TimeSeriesEngine().analyze(frame, value_column="Sıcaklık (°C)").summary
+    assert summary.aggregation == "ortalama" and summary.value_label == "Sıcaklık (°C) ortalaması"
+    expected = frame.groupby(frame["zaman"].dt.date)["Sıcaklık (°C)"].mean()
+    assert summary.forecast[0].mean == pytest.approx(expected.mean(), abs=0.5)
+    assert "beklenen ortalama değer 20" in summary.forecast_text and "toplam" not in summary.forecast_text
+
+
+def test_day_without_measurement_is_interpolated_not_zero() -> None:
+    frame = _measure_log()
+    gap = frame["zaman"].dt.date == pd.Timestamp("2025-03-20").date()
+    summary = TimeSeriesEngine().analyze(frame[~gap], value_column="Sıcaklık (°C)").summary
+    assert any("Hiç kaydı olmayan 1 gün komşu dönemlerin arasına düşen değerle" in note for note in summary.notes)
+    assert summary.anomalies == []
+
+
+def test_regular_log_is_analysed_by_its_measure() -> None:
+    """Regresyon: düzenli tutulan sensör kaydında her gün 24 olan kayıt sayısı "tahmin ediliyordu"."""
+    frame = _measure_log()
+    summary = TimeSeriesEngine().analyze(frame, auto_measure=True).summary
+    assert summary.value_column == "Sıcaklık (°C)"
+    assert "günde yaklaşık 24 kayıt" in summary.notes[0]
+    # Kullanıcı kayıt sayısını bilerek seçerse isteği değiştirilmez.
+    assert TimeSeriesEngine().analyze(frame).summary.value_column is None
+
+
+def test_monthly_summary_table_uses_the_revenue_column() -> None:
+    months = pd.date_range("2022-01-01", periods=36, freq="MS")
+    frame = pd.DataFrame({"Ay": months, "Personel": np.arange(36) + 10, "Net Satış": np.linspace(1000, 4500, 36)})
+    summary = TimeSeriesEngine().analyze(frame, auto_measure=True).summary
+    assert summary.value_label == "Net Satış toplamı" and summary.frequency == "M"
+    assert summary.level_change > 1
+
+
+@pytest.mark.parametrize("day", ["start", "end"])
+def test_monthly_labels_do_not_drop_the_latest_month(day: str) -> None:
+    """Regresyon: tarihi ayın 1'i (ya da son günü) yazılan özet tabloda son (ilk) ay "tam kapsanmadı" diye atılıyordu."""
+    months = pd.period_range("2023-01", periods=30, freq="M")
+    frame = pd.DataFrame({"ay": months.to_timestamp(how=day).normalize(), "ciro": np.linspace(100, 160, 30)})
+    summary = TimeSeriesEngine().analyze(frame, value_column="ciro").summary
+    assert (summary.start, summary.end, summary.periods) == ("2023-01-01", "2025-06-01", 30)
+    assert summary.notes == []
+
+
+def test_ordinary_spread_of_small_counts_is_not_unusual() -> None:
+    rng = np.random.default_rng(11)
+    found = [len(TimeSeriesEngine().analyze(_events(rng.poisson(5, 200)), frequency="D").summary.anomalies)
+             for _ in range(12)]
+    assert sum(found) <= 1
+
+
+def test_irregular_events_keep_the_record_count(daily_frame: pd.DataFrame) -> None:
+    summary = TimeSeriesEngine().analyze(daily_frame.assign(tutar=5.0), auto_measure=True).summary
+    assert summary.value_column is None and summary.value_label == "Kayıt sayısı"
+
+
+def test_measure_options_offer_only_meaningful_summaries() -> None:
+    frame = pd.DataFrame({"tutar": [1.0, 2.5, 3.0], "indirim_oranı": [0.1, 0.2, 0.3], "bakiye": [5.0, 6.5, 7.0]})
+    labels = [measure_label(*option) for option in measure_options(frame)]
+    assert labels == ["tutar toplamı", "tutar ortalaması", "indirim_oranı ortalaması", "bakiye ortalaması"]
+
+
+def test_small_rates_are_not_rounded_to_zero() -> None:
+    days = pd.date_range("2024-01-01", periods=120)
+    frame = pd.DataFrame({"tarih": days, "indirim_oranı": 0.034 + 0.002 * np.sin(np.arange(120))})
+    summary = TimeSeriesEngine().analyze(frame, value_column="indirim_oranı").summary
+    assert "0,034" in summary.trend_text and "ortalama değer 0,03" in summary.forecast_text

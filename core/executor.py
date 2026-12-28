@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import numpy as np
@@ -9,6 +10,7 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from core.columns import (
+    datetime_text_notes,
     is_identifier_name,
     is_text_series,
     numeric_text_ratio,
@@ -16,7 +18,7 @@ from core.columns import (
     parse_numeric_text,
     text_columns,
 )
-from core.formatting import decimal_tr
+from core.formatting import decimal_tr, integer_tr
 
 
 class AuditLog(BaseModel):
@@ -78,6 +80,25 @@ class ActionExecutor:
             before_sample=before_sample, after_sample=after_sample,
             sample_rows=[int(row) if isinstance(row, (int, np.integer)) else str(row) for row in sample_rows],
         ))
+
+    def drop_saved_index(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """`to_csv` ile yanlışlıkla kaydedilmiş satır numarası sütununu (`Unnamed: 0`) kaldırır.
+
+        Yalnızca adsız ve birer birer artan tam sayı sütunu hedeflenir. Kalırsa ölçü sanılır ve her satırı
+        benzersiz yaptığı için mükerrer kayıtlar bulunamaz.
+        """
+        result = frame.copy()
+        for column in list(result.columns):
+            series = result[column]
+            if (
+                re.fullmatch(r"Unnamed: \d+", str(column)) and len(series) > 1
+                and pd.api.types.is_integer_dtype(series) and bool((series.diff().iloc[1:] == 1).all())
+            ):
+                self._record(str(column), "Satır numarasını kaldır",
+                             "Adsız sütun yalnızca kaydedilmiş satır numarası içerdiği için kaldırıldı.",
+                             len(series), series, [])
+                result = result.drop(columns=[column])
+        return result
 
     def drop_constant_columns(self, frame: pd.DataFrame) -> pd.DataFrame:
         result = frame.copy()
@@ -144,11 +165,29 @@ class ActionExecutor:
             if current_column not in result.columns:
                 continue
             original = result[current_column].copy()
-            result[current_column] = result[current_column].map(lambda value: value.strip() if isinstance(value, str) else value)
-            changed = int((original.fillna("").astype(str) != result[current_column].fillna("").astype(str)).sum())
-            if changed:
-                self._record(str(current_column), "Boşlukları temizle", "Metin başı ve sonundaki boşluklar kaldırıldı.",
-                             changed, original, result[current_column])
+            stripped = original.map(lambda value: value.strip() if isinstance(value, str) else value)
+            blank = original.notna() & (stripped == "").fillna(False).astype(bool)
+            result[current_column] = stripped.mask(blank)
+            changed = blank | (original.notna() & (original != stripped).fillna(False).astype(bool))
+            if changed.any():
+                reason = "Metin başı ve sonundaki boşluklar kaldırıldı."
+                if blank.any():
+                    reason += f" İçeriği olmayan {integer_tr(int(blank.sum()))} hücre eksik değer sayıldı."
+                self._record(str(current_column), "Boşlukları temizle", reason, int(changed.sum()), original,
+                             result[current_column], changed=changed)
+        return result
+
+    def blank_infinite_values(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Sonsuz değer (sıfıra bölme kalıntısı "inf") ölçüm değildir; ortalamayı ve modelleri bozar, eksik sayılır."""
+        result = frame.copy()
+        for column in result.select_dtypes(include="number").columns:
+            infinite = result[column].isin([np.inf, -np.inf])
+            if infinite.any():
+                before = result[column].copy()
+                result[column] = result[column].mask(infinite)
+                self._record(str(column), "Sonsuz değerleri boş bırak",
+                             "Sonsuz (inf) değer bir ölçüm değildir; eksik değer sayıldı.",
+                             int(infinite.sum()), before, result[column], changed=infinite)
         return result
 
     def impute_median(self, frame: pd.DataFrame, column: str) -> pd.DataFrame:
@@ -239,9 +278,17 @@ class ActionExecutor:
             if parsed is None:
                 continue
             valid = series.notna() & parsed.notna()
+            unread = series.notna() & parsed.isna() & (series.astype(str).str.strip() != "")
             result[current_column] = parsed
-            self._record(str(current_column), "Tarihleri dönüştür", "Tarih biçimi standartlaştırıldı.",
-                         int(valid.sum()), series, result[current_column])
+            reason = " ".join(["Tarih biçimi standartlaştırıldı.", *datetime_text_notes(series)])
+            self._record(str(current_column), "Tarihleri dönüştür", reason,
+                         int(valid.sum()), series, result[current_column], changed=valid)
+            if unread.any():
+                # Ayrı kayıt: kaybolan değerler dönüştürülenlerin arasında gizlenmez, örnekleri audit'te görünür.
+                self._record(str(current_column), "Okunamayan tarihleri boş bırak",
+                             f"{integer_tr(int(unread.sum()))} değer sütunun tarih biçimine uymadığı için boş bırakıldı; "
+                             "kaynak kayıtları inceleyin.",
+                             int(unread.sum()), series, result[current_column], changed=unread)
         return result
 
     def cap_outliers_iqr(self, frame: pd.DataFrame, multiplier: float = 1.5,

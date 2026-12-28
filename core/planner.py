@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Literal, TypeVar
 
 import pandas as pd
@@ -32,6 +33,11 @@ class PlanOrigin(BaseModel):
     source: Literal["Gemini", "yerel kurallar"]
     reason: str
     error: bool = False
+
+
+# Tek yerden değişir: Google modelleri düzenli olarak kapatıyor (gemini-2.5-flash 1 Aralık 2026'da kapandı).
+# Kod değiştirmeden denemek için AUTOPILOT_GEMINI_MODEL ortam değişkeni kullanılabilir.
+GEMINI_MODEL = os.environ.get("AUTOPILOT_GEMINI_MODEL") or "gemini-3.5-flash-lite"
 
 
 def request_structured(api_key: str, model: str, contents: str, schema: type[SchemaT]) -> SchemaT:
@@ -69,7 +75,7 @@ class AnalysisPlan(BaseModel):
 
 
 class GeminiPlanner:
-    def __init__(self, api_key: str | None = None, model: str = "gemini-2.5-flash") -> None:
+    def __init__(self, api_key: str | None = None, model: str = GEMINI_MODEL) -> None:
         self.api_key = api_key.strip() if api_key else ""
         self.model = model
         self.origin = PlanOrigin(source="yerel kurallar", reason="Henüz plan üretilmedi.")
