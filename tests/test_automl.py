@@ -80,7 +80,7 @@ def test_post_outcome_column_is_flagged_as_leakage(orders: pd.DataFrame) -> None
     assert result.leakage_suspects == ["order_delivered_customer_date"]
     warning = result.leakage_warnings[0]
     assert warning.startswith("Olası hedef sızıntısı: “order_delivered_customer_date”")
-    assert "dolu olduğu kayıtların %100'inde hedef “delivered”" in warning
+    assert "dolu olduğu kayıtların %100 kadarında hedef “delivered”" in warning
 
 
 def test_legitimate_strong_predictors_are_not_flagged(orders: pd.DataFrame) -> None:
@@ -211,3 +211,78 @@ def test_day_difference_is_named_in_its_natural_direction() -> None:
     delivery = (order + pd.Timedelta(days=3)).where(order < "2024-06-01")  # yeni siparişler teslim edilmedi
     features = AutoMLEngine._prepare_features(pd.DataFrame({"sipariş": order, "teslim": delivery}))
     assert features["teslim − sipariş (gün)"].dropna().eq(3).all()
+
+
+# --- Dengesiz sınıflar ve sınıf bazında başarı ---------------------------------------------------
+
+
+def _sensor(rows: int = 1200, alarms: int = 40) -> pd.DataFrame:
+    rng = np.random.default_rng(6)
+    temperature = rng.normal(20, 3, rows)
+    temperature[:alarms] = rng.normal(80, 3, alarms)
+    return pd.DataFrame({
+        "sıcaklık": temperature, "nem": rng.normal(50, 5, rows), "durum": np.where(temperature > 50, "ALARM", "OK"),
+    })
+
+
+def test_rare_class_is_not_hidden_by_a_weighted_average() -> None:
+    """Regresyon: %0,1'lik ALARM sınıfı kusursuz bulunduğu halde "bu hedef tahmin edilemiyor" deniyordu."""
+    result = AutoMLEngine().run(_sensor(), "durum")
+    assert result.metric == "F1-Score (Macro)" and result.beats_baseline
+    assert result.baseline_score == pytest.approx(0.5, abs=0.02) and result.best_score > 0.95
+    assert "makro F1" in result.verdict and "“ALARM”: testteki 8 kaydın" in result.verdict
+    assert "kararsızdır" in result.verdict  # 10'dan az örnek
+
+
+def test_unpredictable_rare_class_is_reported_as_missed() -> None:
+    frame = _sensor().assign(durum=np.random.default_rng(1).permutation(np.repeat(["OK", "ALARM"], [1140, 60])))
+    result = AutoMLEngine().run(frame, "durum")
+    assert not result.beats_baseline and result.leakage_warnings == []
+    assert "geçemedi" in result.verdict and "“ALARM”: testteki 12 kaydın" in result.verdict
+
+
+def test_class_report_matches_hand_count() -> None:
+    truth = pd.Series(["a"] * 6 + ["b"] * 3 + ["c"])
+    predicted = ["a", "a", "a", "a", "b", "b", "b", "b", "a", "a"]
+    report, text = AutoMLEngine._class_report(truth, predicted, truth, imbalanced=False)
+    rows = report.set_index("Sınıf")
+    assert rows.loc["a", "Duyarlılık"] == pytest.approx(4 / 6) and rows.loc["a", "Kesinlik"] == pytest.approx(4 / 6)
+    assert rows.loc["b", "Duyarlılık"] == pytest.approx(2 / 3) and rows.loc["b", "Kesinlik"] == pytest.approx(2 / 4)
+    assert rows.loc["c", "Duyarlılık"] == 0 and rows.loc["c", "En çok karıştığı sınıf"] == "a"
+    assert text == ""  # üç dengeli sınıfta tek cümle yanıltıcı olur; tablo gösterilir
+
+
+def test_strongest_feature_of_a_modest_model_is_not_called_leakage() -> None:
+    """Regresyon: vasat bir modelde tek işe yarar özellik (Glucose) "olası hedef sızıntısı" sayılıyordu."""
+    rng = np.random.default_rng(12)
+    glucose = rng.normal(120, 30, 1500)
+    frame = pd.DataFrame({"glikoz": glucose, "tansiyon": rng.normal(70, 10, 1500),
+                          "hasta": (glucose + rng.normal(0, 45, 1500) > 125).astype(int)})
+    result = AutoMLEngine().run(frame, "hasta")
+    assert result.beats_baseline and result.best_score < 0.85
+    assert result.leakage_warnings == []
+
+
+def test_ordinary_gaps_are_not_leakage_when_a_class_is_rare() -> None:
+    """Eksiklik imzası ağırlıklı F1 ile de ölçülür; hedefle ilgisi olmayan boşluklar yine uyarı vermemeli."""
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        level = rng.normal(size=1500)
+        frame = pd.DataFrame({
+            "seviye": level, "yedek": rng.normal(size=1500), "not_puanı": rng.normal(size=1500),
+            "durum": np.select([level > 1.9, level < -1.9], ["YÜKSEK", "DÜŞÜK"], "NORMAL"),
+        })
+        frame.loc[rng.random(1500) < 0.3, "yedek"] = np.nan
+        frame.loc[rng.random(1500) < 0.02, "not_puanı"] = np.nan
+        result = AutoMLEngine().run(frame, "durum")
+        assert result.beats_baseline and not {"yedek", "not_puanı"} & set(result.leakage_suspects)
+
+
+def test_copy_of_the_target_is_still_called_leakage() -> None:
+    rng = np.random.default_rng(13)
+    grade = rng.normal(55, 15, 800)
+    frame = pd.DataFrame({"ortalama_notu": grade, "sınıf_mevcudu": rng.normal(30, 5, 800),
+                          "sonuç": np.where(grade >= 50, "Geçti", "Kaldı")})
+    result = AutoMLEngine().run(frame, "sonuç")
+    assert result.leakage_suspects == ["ortalama_notu"]
+    assert "%100 kadarını tek başına açıklıyor" in result.leakage_warnings[0]

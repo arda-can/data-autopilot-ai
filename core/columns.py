@@ -147,6 +147,22 @@ def is_identifier_column(series: pd.Series, name: object) -> bool:
     )
 
 
+# Dönem ya da grup içinde toplanması anlamsız ölçüler: puan, oran, sıcaklık, bakiye…
+_AVERAGED = vocabulary(
+    "puan", "puanı", "skor", "skoru", "score", "rating", "oran", "oranı", "rate", "ratio", "yüzde", "percent", "yaş",
+    "yaşı", "age", "fiyat", "fiyatı", "price", "sıcaklık", "sıcaklığı", "temperature", "temp", "süre", "süresi",
+    "duration", "hız", "hızı", "speed", "nem", "humidity", "basınç", "basıncı", "pressure", "gerilim", "voltage",
+    "nabız", "bakiye", "bakiyesi", "balance", "stok", "stoku", "stock", "seviye", "seviyesi", "level", "kur", "kuru",
+    "faiz", "faizi", "memnuniyet", "memnuniyeti", "satisfaction", "ortalama", "ortalaması", "average", "avg", "mean",
+    "vize", "final", "notu",
+)
+
+
+def is_averaged_name(name: object) -> bool:
+    """Ad, toplanınca anlamını yitiren bir ölçüyü mü gösteriyor? (“Nem (%)”, “değerlendirme_puanı”)"""
+    return has_token(name, _AVERAGED) or any(sign in str(name) for sign in "%°")
+
+
 def is_geo_coordinate_name(name: object) -> bool:
     return has_token(name, _GEO_TOKENS)
 

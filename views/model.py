@@ -88,6 +88,13 @@ if automl.leakage_warnings:
     )
 st.subheader("Model Karşılaştırması")
 st.dataframe(display_table(automl.leaderboard.rename(columns=metric_label)), width="stretch", hide_index=True)
+if automl.class_report is not None:
+    st.subheader("Sınıf Bazında Başarı")
+    st.dataframe(display_table(automl.class_report), width="stretch", hide_index=True)
+    st.caption(
+        "En iyi modelin test bölmesindeki sonucu. Duyarlılık: o sınıftaki kayıtların ne kadarı bulundu. "
+        "Kesinlik: model o sınıfı söylediğinde ne kadar haklı çıktı."
+    )
 st.subheader("Özellik Önemi")
 st.plotly_chart(automl.figure, width="stretch")
 

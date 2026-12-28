@@ -15,7 +15,7 @@ from sklearn.decomposition import PCA
 from sklearn.preprocessing import MinMaxScaler, StandardScaler
 
 from core.automl import AutoMLEngine, AutoMLResult
-from core.columns import has_token, is_geo_coordinate_name, is_identifier_column, vocabulary
+from core.columns import fold, has_token, is_geo_coordinate_name, is_identifier_column, value_text, vocabulary
 from core.executor import ActionExecutor, AuditLog, RejectedAction
 from core.formatting import decimal_tr, integer_tr, localize_figure, short_tr
 from core.health import DataHealthAnalyzer, HealthReport, OutlierFinding
@@ -56,10 +56,17 @@ class AutopilotResult:
 _OUTCOME_TARGETS = vocabulary(
     "target", "hedef", "churn", "score", "skor", "skoru", "status", "durum", "durumu", "sonuç", "sonucu",
 )
+# Az değerli olduklarında neredeyse her zaman tahmin edilmek istenen sonuçtur; ölçü ve puanlardan önce gelir.
+_EVENT_TARGETS = vocabulary(
+    "target", "hedef", "churn", "churned", "attrition", "outcome", "exited", "default", "temerrüt", "fraud",
+    "dolandırıcılık", "survived", "diagnosis", "tanı", "teşhis", "converted", "dönüşüm", "ayrılma", "ayrıldı", "terk",
+)
+_FLAG_VALUES = frozenset({"0", "1", "yes", "no", "evet", "hayir", "true", "false", "y", "n", "e", "h"})
 _LABEL_TARGETS = vocabulary("label", "class", "sınıf", "sınıfı")
 _MEASURE_TARGETS = vocabulary(
     "harcama", "harcaması", "price", "fiyat", "fiyatı", "tutar", "tutarı", "value", "consumption", "tüketim",
-    "tüketimi", "weight", "freight", "power", "energy",
+    "tüketimi", "weight", "freight", "power", "energy", "maaş", "maaşı", "salary", "satış", "sales", "revenue", "gelir",
+    "ciro", "charges",
 )
 _CHART_SAMPLE = 2_500
 _SILHOUETTE_SAMPLE = 2_000
@@ -112,7 +119,7 @@ class AutopilotEngine:
         timeseries_message = ""
         if date_columns(cleaned):
             try:
-                timeseries = TimeSeriesEngine().analyze(cleaned)
+                timeseries = TimeSeriesEngine().analyze(cleaned, auto_measure=True)
             except ValueError as exc:
                 timeseries_message = f"Zaman serisi analizi yapılamadı: {exc}"
         # Zaman serisi bölümü varsa ham aylık alan grafiği gereksiz ve yanıltıcı (kenar dönemleri içerir).
@@ -155,10 +162,12 @@ class AutopilotEngine:
     def _select_charts(
         self, frame: pd.DataFrame, include_time_chart: bool = True
     ) -> tuple[list[ChartInsight], list[str]]:
-        numeric = [
+        measures = [
             str(column) for column in frame.select_dtypes(include="number").columns
             if not self._is_identifier(frame, str(column))
         ]
+        # 0/1 göstergesi yalnızca korelasyonda anlamlıdır; kümeleme, dağılım ve eksenler gerçek ölçülerle kurulur.
+        numeric = [column for column in measures if frame[column].nunique(dropna=True) > 2]
         categorical = [
             str(column) for column in frame.columns
             if not pd.api.types.is_numeric_dtype(frame[column])
@@ -275,17 +284,18 @@ class AutopilotEngine:
                               color_discrete_sequence=px.colors.qualitative.Bold,
                               title="3D metrik uzayı"),
                 sample_size=len(scatter3) if sampled else None)
-        correlation = frame[numeric].corr(min_periods=_MIN_FINDING_ROWS) if len(numeric) >= 2 else pd.DataFrame()
+        correlation = frame[measures].corr(min_periods=_MIN_FINDING_ROWS) if len(measures) >= 2 else pd.DataFrame()
         upper = correlation.where(np.triu(np.ones(correlation.shape), k=1).astype(bool))
         pairs = upper.stack().dropna().sort_values(key=lambda values: values.abs(), ascending=False) \
-            if len(numeric) >= 2 else pd.Series(dtype=float)
-        if len(numeric) >= 3 and not pairs.empty:
+            if len(measures) >= 2 else pd.Series(dtype=float)
+        if len(measures) >= 3 and not pairs.empty:
             # Korelasyonun işareti anlamlıdır: ölçek −1…1 arasında ve sıfır ortada (renksiz).
             add("Korelasyon Isı Haritası", "Üç veya daha fazla güvenli sayısal metrik bulundu.",
                 self._correlation_text(pairs),
                 px.imshow(correlation.round(2), text_auto=True, color_continuous_scale="RdBu_r", zmin=-1, zmax=1))
 
         if len(numeric) >= 2:
+            pairs = pairs[[first in numeric and second in numeric for first, second in pairs.index]]
             if not pairs.empty:
                 first_pair = pairs.index[0]
                 pair = [str(first_pair[0]), str(first_pair[1])]
@@ -423,10 +433,18 @@ class AutopilotEngine:
             candidates.append(name)
         if not candidates:
             return None
-        preferred = _OUTCOME_TARGETS | _LABEL_TARGETS | _MEASURE_TARGETS
+        preferred = _OUTCOME_TARGETS | _EVENT_TARGETS | _LABEL_TARGETS | _MEASURE_TARGETS
         preferred_candidates = [column for column in candidates if has_token(column, preferred)]
         if preferred_candidates:
             return max(preferred_candidates, key=lambda column: self._target_score(frame[column], column))
+        # Ad ipucu vermiyorsa son evet/hayır ya da 0/1 sütunu: tahmin tablolarında sonuç genellikle sona yazılır.
+        flags = [
+            column for column in candidates
+            if frame[column].nunique(dropna=True) == 2
+            and {fold(value) for value in value_text(frame[column]).dropna().unique()} <= _FLAG_VALUES
+        ]
+        if flags:
+            return flags[-1]
         numeric = [
             column for column in candidates
             if pd.api.types.is_numeric_dtype(frame[column])
@@ -441,6 +459,8 @@ class AutopilotEngine:
             score += 5
         if has_token(column, _OUTCOME_TARGETS):
             score += 20
+        if has_token(column, _EVENT_TARGETS) and series.nunique(dropna=True) <= 10:
+            score += 30
         if has_token(column, _MEASURE_TARGETS):
             score += 15
         if 2 <= series.nunique(dropna=True) <= 25:

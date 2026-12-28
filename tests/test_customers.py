@@ -186,3 +186,10 @@ def test_cumulative_revenue_curve_never_falls() -> None:
     _, _, curve = historical_value(transactions, horizons=(3,))
     # 0. ay: (10 + 100) / 2; 1. ay: iki kohort da gözlenmiş, +10/2; sonrası yalnızca eski kohort: +10.
     assert curve == pytest.approx([55, 60, 70, 80, 90, 100])
+
+
+def test_same_column_cannot_play_two_roles() -> None:
+    """Regresyon: müşteri ve tutar için aynı sütun seçilince ekranda ham bir pandas hatası görünüyordu."""
+    frame = _frame([("A", "2025-01-01", 100), ("B", "2025-03-01", 50)])
+    with pytest.raises(ValueError, match="farklı sütunlar seçilmeli"):
+        CustomerAnalyzer().analyze(frame, CustomerColumns(customer="tutar", date="tarih", amount="tutar"))

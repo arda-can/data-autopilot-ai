@@ -7,15 +7,16 @@ import io
 import pandas as pd
 import streamlit as st
 
-from core.columns import is_identifier_name, is_key_like, is_text_series
+from core.columns import is_geo_coordinate_name, is_identifier_name, is_key_like, is_text_series
 from core.customers import DEFINITIONS, WINDOW_OPTIONS
 from core.formatting import decimal_tr, display_table, escape_markdown, integer_tr
 from core.metadata import MetadataGenerator
 from views.common import (
-    customer_analysis_for, customer_request, default_customer_request, index_of, remember, require_result,
+    customer_analysis_for, customer_request, default_customer_request, index_of, remember, remembered, require_result,
 )
 
 NONE = "— yok —"
+PICK = "— seçin —"
 
 result = require_result()
 cleaned = result.cleaned_frame
@@ -35,27 +36,30 @@ date_columns = [str(column) for column in cleaned.columns if pd.api.types.is_dat
 number_columns = [
     str(column) for column in cleaned.columns
     if pd.api.types.is_numeric_dtype(cleaned[column]) and not pd.api.types.is_bool_dtype(cleaned[column])
+    and not is_identifier_name(column) and not is_geo_coordinate_name(column)
 ]
 if not (key_columns and date_columns and number_columns):
     st.info("Müşteri analizi için bir müşteri kimliği, bir tarih ve bir tutar (sayı) sütunu gerekir.")
     st.stop()
 
-current = customer_request(result) or (None, None, None, None, "Tüm veri", None)
-if default_customer_request(result) is None:
+detected = default_customer_request(result)
+current = remembered("customer_request", detected) or (None, None, None, None, "Tüm veri", None)
+if detected is None:
+    key_columns, date_columns, number_columns = ([PICK, *options] for options in (key_columns, date_columns, number_columns))
     st.info("Müşteri, tarih ve tutar sütunları otomatik bulunamadı; aşağıdan seçin.")
 group_options = [
     column for column in key_columns
-    if column != current[0] and is_text_series(cleaned[column]) and 1 < cleaned[column].nunique() <= 20
+    if column not in (PICK, current[0]) and is_text_series(cleaned[column]) and 1 < cleaned[column].nunique() <= 20
     and not MetadataGenerator.is_sensitive_column(cleaned[column], column)
 ]
-with st.expander("Sütunlar ve pencere", expanded=default_customer_request(result) is None):
+with st.expander("Sütunlar ve pencere", expanded=detected is None):
     left, middle, right = st.columns(3)
     customer = left.selectbox("Müşteri kimliği", key_columns, index=index_of(key_columns, current[0]),
                               key="cust_customer")
     date = middle.selectbox("İşlem tarihi", date_columns, index=index_of(date_columns, current[1]), key="cust_date")
     amount = right.selectbox("Tutar", number_columns, index=index_of(number_columns, current[2]), key="cust_amount")
     left, middle, right = st.columns(3)
-    order_options = [NONE, *[column for column in key_columns if column != customer]]
+    order_options = [NONE, *[column for column in key_columns if column not in (PICK, customer)]]
     order = left.selectbox("Sipariş numarası (isteğe bağlı)", order_options,
                            index=index_of(order_options, current[3]), key="cust_order")
     windows = list(WINDOW_OPTIONS)
@@ -63,8 +67,11 @@ with st.expander("Sütunlar ve pencere", expanded=default_customer_request(resul
     group_choices = [NONE, *group_options]
     group = right.selectbox("Değer kırılımı (ilk işlemdeki değer)", group_choices,
                             index=index_of(group_choices, current[5]), key="cust_group")
-request = (customer, date, amount, None if order == NONE else order, window, None if group == NONE else group)
+request = (*(None if value == PICK else value for value in (customer, date, amount)),
+           None if order == NONE else order, window, None if group == NONE else group)
 remember("customer_request", request)
+if customer_request(result) is None:
+    st.stop()
 
 analysis = customer_analysis_for(result, request)
 if isinstance(analysis, str):

@@ -138,8 +138,10 @@ def default_timeseries_request(result: AutopilotResult) -> tuple | None:
     dates = date_columns(result.cleaned_frame)
     if not dates:
         return None
-    default_date = result.timeseries.summary.date_column if result.timeseries is not None else dates[0]
-    return (default_date, None, "auto")
+    if result.timeseries is None:
+        return (dates[0], None, None, "auto")
+    summary = result.timeseries.summary
+    return (summary.date_column, summary.value_column, summary.aggregation, "auto")
 
 
 def timeseries_request(result: AutopilotResult) -> tuple | None:
@@ -156,7 +158,8 @@ def timeseries_for(result: AutopilotResult, request: tuple | None) -> tuple:
     if key not in cache:
         try:
             cache[key] = TimeSeriesEngine().analyze(
-                result.cleaned_frame, date_column=request[0], value_column=request[1], frequency=request[2]
+                result.cleaned_frame, date_column=request[0], value_column=request[1], aggregation=request[2],
+                frequency=request[3],
             )
         except ValueError as exc:
             cache[key] = f"Zaman serisi analizi yapılamadı: {exc}"
@@ -256,7 +259,9 @@ def default_customer_request(result: AutopilotResult) -> tuple | None:
 
 def customer_request(result: AutopilotResult) -> tuple | None:
     """(müşteri, tarih, tutar, sipariş, pencere, kırılım); Müşteri sayfası açılmadıysa otomatik bulunan sütunlar."""
-    return remembered("customer_request", default_customer_request(result))
+    request = remembered("customer_request", default_customer_request(result))
+    # Sütunları kullanıcı seçmeden analiz yapılmaz: sensör verisinde cihaz "müşteri", sıcaklık "tutar" sayılmasın.
+    return None if request is None or None in request[:3] else request
 
 
 def customer_analysis_for(result: AutopilotResult, request: tuple | None) -> CustomerAnalysis | str | None:

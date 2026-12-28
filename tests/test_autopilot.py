@@ -196,3 +196,38 @@ def test_two_rows_do_not_produce_findings() -> None:
     frame = pd.DataFrame(np.random.default_rng(1).normal(size=(2, 4)), columns=list("abcd"))
     charts, insights = AutopilotEngine()._select_charts(frame)
     assert charts == [] and insights == []
+
+
+# --- Hedef önerisi ve grafiklerde 0/1 sütunları --------------------------------------------------
+
+
+@pytest.mark.parametrize(("columns", "expected"), [
+    ({"JobSatisfaction": [1, 2, 3, 4], "MonthlySalary": [3000.5, 4100.0, 5200.0, 6100.0],
+      "Attrition": ["Yes", "No", "No", "Yes"]}, "Attrition"),
+    ({"Pregnancies": [0, 3, 5, 2], "Glucose": [90.0, 120.5, 140.0, 99.0], "Outcome": [0, 1, 1, 0]}, "Outcome"),
+    ({"credit_score": [500, 610, 700, 655], "amount": [10.5, 20.0, 30.0, 25.0], "default": [1, 0, 0, 1]}, "default"),
+    # Adı tanınmayan sonuç sütunu: sondaki evet/hayır sütunu, rastgele bir ölçüden önce gelir.
+    ({"glikoz": [90.5, 120.0, 140.0, 99.0], "sigara": ["Evet", "Hayır", "Evet", "Hayır"],
+      "kalp_hastalığı": [0, 1, 1, 0]}, "kalp_hastalığı"),
+    # İki değerli ama evet/hayır olmayan sütun (cinsiyet) kendiliğinden hedef olmaz.
+    ({"boy": [170.5, 181.0, 165.0, 174.0], "cinsiyet": ["Kadın", "Erkek", "Kadın", "Erkek"]}, "boy"),
+])
+def test_outcome_column_is_suggested_as_target(columns: dict, expected: str) -> None:
+    """Regresyon: İK verisinde "Attrition" yerine "JobSatisfaction", hastane verisinde "Pregnancies" öneriliyordu."""
+    frame = pd.concat([pd.DataFrame(columns)] * 10, ignore_index=True)
+    assert AutopilotEngine()._suggest_target(frame) == expected
+
+
+def test_binary_flag_is_not_used_as_a_measure_axis() -> None:
+    """Regresyon: 0/1 sonuç sütunu radar ve yoğunluk grafiğinde ölçü sayılıyor, "kümeler en çok Outcome'da ayrışıyor" deniyordu."""
+    rng = np.random.default_rng(4)
+    glucose = rng.normal(120, 30, 300)
+    frame = pd.DataFrame({
+        "Glucose": glucose, "BMI": rng.normal(29, 6, 300), "Age": rng.normal(45, 12, 300),
+        "Outcome": (glucose + rng.normal(0, 10, 300) > 125).astype(int),
+    })
+    charts, _ = AutopilotEngine()._select_charts(frame)
+    by_title = {chart.title: chart.insight for chart in charts}
+    assert "Outcome" in by_title["Korelasyon Isı Haritası"]
+    for title in ("Radar / Örümcek Ağı", "3 Boyutlu Metrik Uzayı", "2B Yoğunluk Kontur Haritası"):
+        assert "Outcome" not in by_title[title]

@@ -16,8 +16,10 @@ PROBLEM_LABELS = {"Classification": "Sınıflandırma", "Regression": "Regresyon
 METRIC_LABELS = {
     "Accuracy": "Doğruluk",
     "F1-Score (Weighted)": "Ağırlıklı F1",
+    "F1-Score (Macro)": "Makro F1",
     "R2 Score": "R²",
     "CV F1-Score (Weighted) (ort.)": "Çapraz doğrulama F1",
+    "CV F1-Score (Macro) (ort.)": "Çapraz doğrulama makro F1",
     "CV R2 Score (ort.)": "Çapraz doğrulama R²",
     "CV std": "Std. sapma",
 }

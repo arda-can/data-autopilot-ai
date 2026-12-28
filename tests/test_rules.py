@@ -250,3 +250,9 @@ def test_allowed_numbers_match_despite_missing_cells() -> None:
     assert checked == 4 and mask.tolist() == [False, False, False, False, True]
     mask, _ = violation_mask(frame, DataRule(kind="izinli_değerler", column="oran", values=["0,5", "1.5"]))
     assert mask.tolist() == [False, False, True, False, False]
+
+
+def test_rare_event_is_not_suggested_as_an_invalid_value() -> None:
+    """Regresyon: "OK/ALARM" sütununda yalnızca OK'e izin veren kural öneriliyor, alarmlar ihlal sayılıyordu."""
+    frame = pd.DataFrame({"durum": ["OK"] * 995 + ["ALARM"] * 5})
+    assert [rule for rule in suggest_rules(frame) if rule.kind == "izinli_değerler"] == []

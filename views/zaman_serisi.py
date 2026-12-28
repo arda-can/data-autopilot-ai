@@ -6,11 +6,13 @@ import pandas as pd
 import streamlit as st
 
 from core.columns import value_text
-from core.drift import DriftEngine, prepare_for_comparison, split_by_date, split_by_ranges, split_by_years
+from core.drift import (
+    DriftEngine, default_ranges, observed_days, prepare_for_comparison, split_by_date, split_by_ranges, split_by_years,
+)
 from core.formatting import decimal_tr, display_table, escape_markdown, integer_tr, percent_tr
 from core.ingestion import content_signature, read_tabular_file
 from core.rootcause import MetricSpec, RootCauseAnalyzer, candidate_dimensions
-from core.timeseries import date_columns, value_columns
+from core.timeseries import date_columns, measure_label, measure_options, value_columns
 from views.common import (
     default_timeseries_request, index_of, remember, remembered, require_result, stored_drift, stored_root_cause,
     timeseries_for,
@@ -25,8 +27,8 @@ ts_dates = date_columns(cleaned)
 
 def _timeseries_section() -> None:
     st.header("📈 Zaman Serisi Otopilotu")
-    default_date = default_timeseries_request(result)[0]
-    metric_options = {"Kayıt sayısı": None, **{f"{column} toplamı": column for column in value_columns(cleaned)}}
+    default_date, default_measure, default_summary, _ = default_timeseries_request(result)
+    metric_options = {measure_label(*option): option for option in [(None, None), *measure_options(cleaned)]}
     metric_labels, frequency_labels = list(metric_options), list(FREQUENCY_OPTIONS)
     date_column_ui, metric_ui, frequency_ui = st.columns(3)
     ts_date = date_column_ui.selectbox(
@@ -34,12 +36,13 @@ def _timeseries_section() -> None:
         key="ts_date",
     )
     ts_metric = metric_ui.selectbox(
-        "Ölçü", metric_labels, index=index_of(metric_labels, remembered("ts_metric")), key="ts_metric"
+        "Ölçü", metric_labels, key="ts_metric",
+        index=index_of(metric_labels, remembered("ts_metric", measure_label(default_measure, default_summary))),
     )
     ts_frequency = frequency_ui.selectbox(
         "Frekans", frequency_labels, index=index_of(frequency_labels, remembered("ts_frequency")), key="ts_frequency"
     )
-    request = (ts_date, metric_options[ts_metric], FREQUENCY_OPTIONS[ts_frequency])
+    request = (ts_date, *metric_options[ts_metric], FREQUENCY_OPTIONS[ts_frequency])
     for key, value in (("ts_date", ts_date), ("ts_metric", ts_metric), ("ts_frequency", ts_frequency),
                        ("ts_request", request)):
         remember(key, value)
@@ -211,13 +214,7 @@ def _root_cause_periods(dates: pd.Series) -> tuple | None:
     remember("rc_mode", mode)
     first, last = dates.min().date(), dates.max().date()
     if mode == "İki tarih aralığı":
-        # Varsayılan: son üç ay ile ondan önceki üç ay.
-        current_start = (pd.Timestamp(last) - pd.DateOffset(months=3) + pd.Timedelta(days=1)).date()
-        defaults = (
-            (pd.Timestamp(current_start) - pd.DateOffset(months=3)).date(),
-            (pd.Timestamp(current_start) - pd.Timedelta(days=1)).date(),
-            current_start, last,
-        )
+        defaults = tuple(stamp.date() for stamp in default_ranges(first, last))
         values = []
         for column, key, label, default in zip(
             st.columns(4), ("rc_ref_start", "rc_ref_end", "rc_cur_start", "rc_cur_end"),
@@ -329,14 +326,20 @@ def _root_cause_section() -> None:
     if request is not None and st.button("Değişimi ayrıştır", key="rc_button"):
         date_column, periods, (kind, column, value), dimensions = request
         try:
+            dates = cleaned[date_column].dropna()
             if periods[0] == "ranges":
                 parts = split_by_ranges(cleaned, date_column, periods[1], periods[2])
+                spans = periods[1:]
             elif periods[0] == "years":
                 parts = split_by_years(cleaned, date_column, periods[1], periods[2])
+                spans = [(f"{year}-01-01", f"{year}-12-31") for year in periods[1:]]
             else:
                 parts = split_by_date(cleaned, date_column, periods[1])
+                spans = [(str(dates.min()), str(pd.Timestamp(periods[1]) - pd.Timedelta(days=1))),
+                         (periods[1], str(dates.max()))]
             outcome = RootCauseAnalyzer().analyze(
                 *parts, MetricSpec(kind=kind, column=column, value=value), dimensions=list(dimensions),
+                days=observed_days(dates, *spans),
             )
         except ValueError as exc:
             outcome = f"Ayrıştırma yapılamadı: {exc}"

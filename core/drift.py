@@ -171,6 +171,31 @@ def split_by_ranges(
     return parts[0], parts[1], labels[0], labels[1]
 
 
+def default_ranges(first: pd.Timestamp, last: pd.Timestamp) -> tuple[pd.Timestamp, ...]:
+    """(referans başı, sonu, güncel başı, sonu): son üç ay ile önceki üç ay; veri altı aydan kısaysa iki eşit yarı."""
+    first, last = pd.Timestamp(first).normalize(), pd.Timestamp(last).normalize()
+    day = pd.Timedelta(days=1)
+    current_start = last - pd.DateOffset(months=3) + day
+    reference_start = current_start - pd.DateOffset(months=3)
+    if reference_start < first:
+        half = pd.Timedelta(days=max(1, ((last - first).days + 1) // 2))
+        current_start = max(first, last - half + day)
+        reference_start = max(first, current_start - half)
+    return reference_start, max(reference_start, current_start - day), current_start, last
+
+
+def observed_days(
+    dates: pd.Series, reference: tuple[str, str], current: tuple[str, str],
+) -> tuple[int, int]:
+    """İki dönemin veride gerçekten gözlenen gün sayıları: yarım kalan yıl, tam yıl gibi görünmesin."""
+    first, last = dates.min().normalize(), dates.max().normalize()
+    lengths = [
+        (min(pd.Timestamp(end).normalize(), last) - max(pd.Timestamp(start).normalize(), first)).days + 1
+        for start, end in (reference, current)
+    ]
+    return max(0, lengths[0]), max(0, lengths[1])
+
+
 def _dates(frame: pd.DataFrame, date_column: str) -> pd.Series:
     if date_column not in frame.columns or not pd.api.types.is_datetime64_any_dtype(frame[date_column]):
         raise ValueError(f"'{date_column}' bir tarih sütunu değil.")

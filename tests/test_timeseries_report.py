@@ -52,7 +52,7 @@ def test_anomalies_become_a_recommendation(result_with_series: AutopilotResult, 
 def test_failed_baseline_is_a_recommendation(result_with_series: AutopilotResult, series_result: TimeSeriesResult) -> None:
     weak = replace(series_result, summary=series_result.summary.model_copy(update={"beats_baseline": False}))
     report = build_report(replace(result_with_series, timeseries=weak), "x.csv", WHEN)
-    assert any("naif yöntemi anlamlı biçimde geçemedi" in item for item in report.recommendations)
+    assert any("basit yöntemleri anlamlı biçimde geçemedi" in item for item in report.recommendations)
 
 
 def test_html_has_timeseries_section(result_with_series: AutopilotResult, series_result: TimeSeriesResult) -> None:

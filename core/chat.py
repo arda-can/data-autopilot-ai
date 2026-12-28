@@ -12,7 +12,7 @@ import pandas as pd
 import plotly.express as px
 from pydantic import BaseModel
 
-from core.chat_parser import AGG_TR, QueryFilter, QuestionParser, StructuredDataQuery, names_a_person
+from core.chat_parser import AGG_TR, GRAIN_LABELS, QueryFilter, QuestionParser, StructuredDataQuery, names_a_person
 from core.columns import is_text_series, parse_numeric_text
 from core.formatting import decimal_tr, integer_tr, localize_figure
 from core.metadata import DatasetMetadataCard, MetadataGenerator
@@ -22,6 +22,8 @@ __all__ = ["DataChatEngine", "QueryCode", "QueryFilter", "StructuredDataQuery"]
 
 MONTHS_TR = ("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
              "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık")
+_WEEKDAYS = ("Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar")
+_PERIODS = {"day": "D", "week": "W-SUN", "month": "M", "year": "Y"}
 _SQL_AGG = {"mean": "AVG", "sum": "SUM", "count": "COUNT", "min": "MIN", "max": "MAX"}
 
 
@@ -67,7 +69,8 @@ class DataChatEngine:
         card = metadata or MetadataGenerator().generate(frame)
         query = self._plan(question, card, frame)
         filtered, descriptions = self.apply_filters(frame, query)
-        result, summary, figure = self._execute(filtered, query)
+        periods = self._period_count(frame, query) if query.per_grain else None
+        result, summary, figure = self._execute(filtered, query, periods)
         if descriptions:
             summary = f"{summary} Filtre: {'; '.join(descriptions)} ({integer_tr(len(filtered))} kayıt)."
         return result, summary, localize_figure(figure), query
@@ -109,9 +112,11 @@ class DataChatEngine:
             "Türkçe kullanıcı sorusunu yalnızca aşağıdaki KVKK/PII maskeli "
             "metadata ile analiz et. Ham veri isteme veya üretme. Sadece "
             "doğrulanmış StructuredDataQuery JSON'u döndür. Koşullar `filters` içinde "
-            "(tarihler YYYY-MM-DD; hariç tutma `!=`; boş/dolu `is_null`/`not_null`), zaman kırılımı `time_trend` + `time_col` + `time_grain` ile "
+            "(tarihler YYYY-MM-DD; hariç tutma `!=`; boş/dolu `is_null`/`not_null`; tarih sütununda hafta sonu/içi `weekend`/`workday`), zaman kırılımı `time_trend` + `time_col` + `time_grain` ile "
             "verilir. Oran için agg_func `share` + `share_value`, farklı değer sayısı için `nunique`, en düşükten "
-            "sıralama için `ascending` kullan. Soru bu verilerle yanıtlanamıyorsa sütun uydurma.\n"
+            "sıralama için `ascending` kullan. İki tarih arasındaki gün sayısı için bitiş tarihini `target_col`, başlangıcı "
+            "`since_col` olarak ver. “Günde ortalama kaç kayıt / ne kadar ciro” için agg_func `count`/`nunique`/`sum` + `time_col` + "
+            "`per_grain`; haftanın günleri için time_grain `weekday` kullan. Soru bu verilerle yanıtlanamıyorsa sütun uydurma.\n"
             f"Kullanıcı sorusu: {MetadataGenerator.mask_pii(question)}\n"
             f"Metadata: {card.model_dump_json()}"
         )
@@ -123,7 +128,7 @@ class DataChatEngine:
     @staticmethod
     def _validate_columns(query: StructuredDataQuery, frame: pd.DataFrame) -> StructuredDataQuery:
         columns = {str(column) for column in frame.columns}
-        names = [query.group_col, query.target_col, query.time_col, *[item.column for item in query.filters]]
+        names = [query.group_col, query.target_col, query.time_col, query.since_col, *[item.column for item in query.filters]]
         for name in names:
             if name is not None and name not in columns:
                 raise ValueError(f"Plan sütun içermiyor veya geçersiz sütun seçti: {name}")
@@ -135,6 +140,22 @@ class DataChatEngine:
             query.time_col is None or not pd.api.types.is_datetime64_any_dtype(frame[query.time_col])
         ):
             raise ValueError("Zaman kırılımı için geçerli bir tarih sütunu gerekir.")
+        for item in query.filters:
+            if item.operator in ("weekend", "workday") and not pd.api.types.is_datetime64_any_dtype(frame[item.column]):
+                raise ValueError(f"“{item.column}” tarih sütunu değil; hafta sonu koşulu uygulanamaz.")
+        if query.since_col is not None:
+            if query.target_col is None or query.since_col == query.target_col or not all(
+                pd.api.types.is_datetime64_any_dtype(frame[name]) for name in (query.target_col, query.since_col)
+            ):
+                raise ValueError("Süre hesabı için iki farklı tarih sütunu gerekir.")
+            if query.operation not in ("groupby_agg", "time_trend") or query.agg_func in ("share", "nunique", "count"):
+                raise ValueError("Süre yalnızca ortalama, medyan, toplam, en kısa ve en uzun olarak hesaplanır.")
+        if query.per_grain is not None and (
+            query.operation != "groupby_agg" or query.agg_func not in ("count", "nunique", "sum") or query.group_col
+            or query.since_col or (query.agg_func == "count") != (query.target_col is None)
+            or query.time_col is None or not pd.api.types.is_datetime64_any_dtype(frame[query.time_col])
+        ):
+            raise ValueError("Dönem başına ortalama yalnızca kırılımsız sayım ya da toplam ve bir tarih sütunuyla hesaplanır.")
         if query.group_col is not None and MetadataGenerator.is_contact_column(frame[query.group_col], query.group_col):
             raise ValueError(
                 f"“{query.group_col}” kişisel veri içerdiği için değerleri listelenmez; müşteri numarasına göre sorabilirsiniz."
@@ -170,6 +191,11 @@ class DataChatEngine:
                 mask &= series.isna() if item.operator == "is_null" else series.notna()
                 descriptions.append(f"{item.column} {'boş' if item.operator == 'is_null' else 'dolu'}")
                 continue
+            if item.operator in ("weekend", "workday"):
+                weekend = item.operator == "weekend"
+                mask &= (series.dt.dayofweek >= 5) if weekend else (series.dt.dayofweek < 5)
+                descriptions.append(f"{item.column} {'hafta sonu' if weekend else 'hafta içi'}")
+                continue
             if item.operator == "in":
                 if not item.values:
                     raise ValueError(f"“{item.column}” için liste filtresi boş.")
@@ -199,6 +225,8 @@ class DataChatEngine:
 
     @staticmethod
     def _period_labels(periods: pd.Series, grain: str) -> pd.Series:
+        if grain == "weekday":
+            return periods.map(lambda day: _WEEKDAYS[day])
         if grain == "month":
             return periods.map(lambda stamp: f"{MONTHS_TR[stamp.month - 1]} {stamp.year}")
         if grain == "year":
@@ -207,9 +235,26 @@ class DataChatEngine:
             return periods.map(lambda stamp: f"{stamp:%d.%m.%Y} haftası")
         return periods.map(lambda stamp: f"{stamp:%d.%m.%Y}")
 
+    def _period_count(self, frame: pd.DataFrame, query: StructuredDataQuery) -> int:
+        """Dönem başına ortalamanın paydası: tarih koşullarına uyan ilk ve son kayıt arasındaki bütün dönemler.
+
+        Diğer koşullar (ör. şehir) paydayı küçültmez; o şehirde kayıt olmayan gün de sıfır kayıtlı bir gündür.
+        """
+        own = [item for item in query.filters if item.column == query.time_col]
+        stamps = self.apply_filters(frame, query.model_copy(update={"filters": own}))[0][query.time_col].dropna()
+        if stamps.empty:
+            raise ValueError(f"“{query.time_col}” sütununda dönem sayısını hesaplamak için tarih yok.")
+        days = pd.Series(pd.date_range(stamps.min().normalize(), stamps.max().normalize()))
+        for item in own:
+            if item.operator in ("weekend", "workday"):
+                days = days[(days.dt.dayofweek >= 5) == (item.operator == "weekend")]
+        return int(days.dt.to_period(_PERIODS[query.per_grain]).nunique())
+
     def _measure(self, frame: pd.DataFrame, query: StructuredDataQuery) -> tuple[pd.Series, str]:
         """(toplulaştırılacak seri, pandas işlevi). Oran, 0/100 göstergesinin ortalamasıdır; boşlar paydaya girmez."""
         series = frame[query.target_col]
+        if query.since_col is not None:
+            return (series.dt.normalize() - frame[query.since_col].dt.normalize()).dt.days.astype(float), query.agg_func
         if query.agg_func == "share":
             hits = series == self._typed_value(series, query.share_value or "", query.target_col)
             return hits.astype(float).where(series.notna()) * 100, "mean"
@@ -223,27 +268,33 @@ class DataChatEngine:
     def _format_value(value: float, query: StructuredDataQuery) -> str:
         if query.agg_func == "share":
             return f"%{decimal_tr(value, 2)}"
+        if query.since_col is not None:
+            return f"{integer_tr(int(value)) if query.agg_func in ('min', 'max') else decimal_tr(value, 2)} gün"
+        if query.per_grain is not None:
+            return decimal_tr(value, 2)
         return integer_tr(int(value)) if query.agg_func in ("count", "nunique") else decimal_tr(value, 2)
 
-    def _execute(self, frame: pd.DataFrame, query: StructuredDataQuery) -> tuple[pd.DataFrame, str, object]:
+    def _execute(
+        self, frame: pd.DataFrame, query: StructuredDataQuery, periods: int | None = None,
+    ) -> tuple[pd.DataFrame, str, object]:
         group = query.group_col
         target = query.target_col
         if query.operation == "time_trend":
             grain = query.time_grain or "month"
             stamps = frame[query.time_col].dropna()
-            period = {"day": "D", "week": "W-SUN", "month": "M", "year": "Y"}[grain]
-            keys = stamps.dt.to_period(period).dt.start_time
+            keys = stamps.dt.dayofweek if grain == "weekday" else stamps.dt.to_period(_PERIODS[grain]).dt.start_time
             if query.agg_func == "count" or target is None:
                 values = keys.value_counts().sort_index()
                 label = "Kayıt Sayısı"
             else:
                 measure, function = self._measure(frame.loc[stamps.index], query)
                 values = measure.groupby(keys).agg(function).sort_index()
-                label = "Oran (%)" if query.agg_func == "share" else "Değer"
+                label = "Oran (%)" if query.agg_func == "share" else "Süre (gün)" if query.since_col else "Değer"
             result = pd.DataFrame({"Dönem": self._period_labels(pd.Series(values.index), grain).to_numpy(),
                                    label: values.to_numpy()})
-            figure = px.line(x=values.index, y=values.to_numpy(), markers=True, title=query.explanation,
-                             labels={"x": "Dönem", "y": label})
+            axis = {"y": values.to_numpy(), "title": query.explanation, "labels": {"x": "Dönem", "y": label}}
+            figure = (px.bar(x=result["Dönem"], **axis) if grain == "weekday"
+                      else px.line(x=values.index, markers=True, **axis))
             summary = query.explanation
             known = values.dropna()
             if len(known) > 1:
@@ -288,7 +339,23 @@ class DataChatEngine:
         if query.operation == "groupby_agg" and group is None:
             if target is None and query.agg_func != "count":
                 raise ValueError("Hesaplama için hedef sütun gerekir.")
-            if target is None:
+            suffix = ""
+            if query.per_grain:
+                periods = periods or self._period_count(frame, query.model_copy(update={"filters": []}))
+                unit = GRAIN_LABELS[query.per_grain]
+                dated = frame[frame[query.time_col].notna()]
+                if target is None:
+                    total, name = len(dated), f"{unit} başına kayıt sayısı"
+                else:
+                    keys = dated[query.time_col].dt.to_period(_PERIODS[query.per_grain])
+                    total = dated[target].groupby(keys).agg(query.agg_func).sum()
+                    name = f"{unit} başına {'farklı' if query.agg_func == 'nunique' else 'toplam'} {target}"
+                value = total / periods
+                shown = decimal_tr(total, 2) if query.agg_func == "sum" else integer_tr(int(total))
+                suffix = f" ({shown} ÷ {integer_tr(periods)} {unit}; kaydı olmayanlar dahil)"
+                if len(dated) < len(frame):
+                    suffix += f"; tarihi boş {integer_tr(len(frame) - len(dated))} kayıt hesaba girmedi"
+            elif target is None:
                 value, name = len(frame), "Kayıt sayısı"
             else:
                 measure, function = self._measure(frame, query)
@@ -296,10 +363,12 @@ class DataChatEngine:
                 name = {
                     "share": f"{target} = {query.share_value} (%)", "nunique": f"farklı {target}",
                 }.get(query.agg_func, f"{AGG_TR[query.agg_func]} {target}")
+                if query.since_col:
+                    name = f"{AGG_TR[query.agg_func]} {target} − {query.since_col} (gün)"
             if pd.isna(value):
                 raise ValueError(f"Seçilen kayıtlarda “{target}” değeri yok; hesap yapılamadı.")
             result = pd.DataFrame({"Ölçü": [name], "Değer": [value]})
-            summary = f"{query.explanation} Sonuç: {self._format_value(value, query)}."
+            summary = f"{query.explanation} Sonuç: {self._format_value(value, query)}{suffix}."
             return result, summary, px.bar(result, x="Ölçü", y="Değer")
         if group is None or group not in frame:
             raise ValueError("Bu soru için geçerli bir grup sütunu bulunamadı.")
@@ -317,7 +386,8 @@ class DataChatEngine:
         if target is None:
             raise ValueError("Gruplu hesaplama için hedef sütun gerekir.")
         measure, function = self._measure(frame, query)
-        label = _result_name("Oran (%)" if query.agg_func == "share" else "Değer", group)
+        label = _result_name(
+            "Oran (%)" if query.agg_func == "share" else "Süre (gün)" if query.since_col else "Değer", group)
         grouped = measure.groupby(frame[group], dropna=False).agg(function).sort_values(ascending=query.ascending)
         result = grouped.head(query.limit).rename(label).rename_axis(group).reset_index()
         figure = px.line(result, x=group, y=label) if query.chart_type == "line" else px.bar(result, x=group, y=label)
@@ -360,6 +430,10 @@ class DataChatEngine:
                 empty = item.operator == "is_null"
                 py_conditions.append(f"df[{item.column!r}].{'isna' if empty else 'notna'}()")
                 sql_conditions.append(f"{sql_name(item.column)} IS {'NULL' if empty else 'NOT NULL'}")
+            elif item.operator in ("weekend", "workday"):
+                weekend = item.operator == "weekend"
+                py_conditions.append(f"(df[{item.column!r}].dt.dayofweek {'>=' if weekend else '<'} 5)")
+                sql_conditions.append(f"EXTRACT(ISODOW FROM {sql_name(item.column)}) {'>=' if weekend else '<'} 6")
             elif item.operator == "in":
                 py_conditions.append(f"df[{item.column!r}].isin([{', '.join(py_value(item.column, v) for v in item.values)}])")
                 sql_conditions.append(f"{sql_name(item.column)} IN ({', '.join(sql_value(item.column, v) for v in item.values)})")
@@ -381,7 +455,11 @@ class DataChatEngine:
         if agg == "share":
             lines.append(f"olcu = (df[{target!r}] == {py_value(target, query.share_value)}).astype(float)"
                          f".where(df[{target!r}].notna()) * 100")
-        series_code, function = ("olcu", "mean") if agg == "share" else (f"df[{target!r}]", agg)
+        if query.since_col:
+            lines.append(f"olcu = (df[{target!r}].dt.normalize() - df[{query.since_col!r}].dt.normalize()).dt.days")
+        series_code, function = (
+            ("olcu", "mean") if agg == "share" else ("olcu", agg) if query.since_col else (f"df[{target!r}]", agg)
+        )
 
         def sql_agg(column: str) -> str:
             if agg == "share":
@@ -390,25 +468,48 @@ class DataChatEngine:
                         f"WHEN {name} = {sql_value(column, query.share_value)} THEN 1.0 ELSE 0.0 END)")
             if agg == "nunique":
                 return f"COUNT(DISTINCT {sql_name(column)})"
+            value = sql_name(column)
+            if query.since_col:
+                value = f"CAST({value} AS DATE) - CAST({sql_name(query.since_col)} AS DATE)"
             if agg == "median":
-                return f"PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY {sql_name(column)})"
-            return f"{_SQL_AGG[agg]}({sql_name(column)})"
+                return f"PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY {value})"
+            return f"{_SQL_AGG[agg]}({value})"
 
         operation = query.operation
         if operation == "time_trend":
             grain = query.time_grain or "month"
-            period = {"day": "D", "week": "W-SUN", "month": "M", "year": "Y"}[grain]
-            key = f"df[{query.time_col!r}].dt.to_period({period!r}).dt.start_time"
+            key = f"df[{query.time_col!r}].dt." + (
+                "dayofweek" if grain == "weekday" else f"to_period({_PERIODS[grain]!r}).dt.start_time")
             if agg == "count" or target is None:
                 lines.append(f"sonuc = {key}.value_counts().sort_index()")
                 measure = "COUNT(*)"
             else:
                 lines.append(f"sonuc = {series_code}.groupby({key}).agg({function!r}).sort_index()")
                 measure = sql_agg(target)
-            truncated = f"DATE_TRUNC('{grain}', {sql_name(query.time_col)})"
+            time = sql_name(query.time_col)
+            truncated = f"EXTRACT(ISODOW FROM {time})" if grain == "weekday" else f"DATE_TRUNC('{grain}', {time})"
             sql = (f"SELECT {truncated} AS donem, {measure} AS deger\nFROM veri{where}"
                    f"{' AND ' if where else chr(10) + 'WHERE '}{sql_name(query.time_col)} IS NOT NULL"
                    f"\nGROUP BY donem\nORDER BY donem;")
+        elif query.per_grain:
+            time, grain = sql_name(query.time_col), query.per_grain
+            own = [sql for sql, item in zip(sql_conditions, query.filters) if item.column == query.time_col]
+            scope = f" WHERE {' AND '.join(own)}" if own else ""
+            kind = next((item.operator for item in query.filters
+                         if item.column == query.time_col and item.operator in ("weekend", "workday")), None)
+            lines.append(f"donem_sayisi = {self._period_count(frame, query)}  # {GRAIN_LABELS[grain]}, kayıt olmayanlar dahil")
+            if target is None:
+                lines.append(f"sonuc = df[{query.time_col!r}].notna().sum() / donem_sayisi")
+            else:
+                lines.append(f"donem = df[{query.time_col!r}].dt.to_period({_PERIODS[grain]!r})")
+                lines.append(f"sonuc = df[{target!r}].groupby(donem).agg({agg!r}).sum() / donem_sayisi")
+            measure = "COUNT(*)" if target is None else sql_agg(target)
+            sql = (f"SELECT SUM(donem.deger) * 1.0 / (\n  SELECT COUNT(DISTINCT DATE_TRUNC('{grain}', gun))\n"
+                   f"  FROM GENERATE_SERIES((SELECT MIN({time}) FROM veri{scope})::date, "
+                   f"(SELECT MAX({time}) FROM veri{scope})::date, INTERVAL '1 day') AS gun"
+                   + (f"\n  WHERE EXTRACT(ISODOW FROM gun) {'>=' if kind == 'weekend' else '<'} 6" if kind else "")
+                   + f"\n) AS deger\nFROM (\n  SELECT {measure} AS deger FROM veri{where.replace(chr(10), ' ')}"
+                   f"{' AND ' if where else ' WHERE '}{time} IS NOT NULL\n  GROUP BY DATE_TRUNC('{grain}', {time})\n) AS donem;")
         elif operation == "groupby_agg" and group is None:
             lines.append("sonuc = len(df)" if target is None else f"sonuc = {series_code}.agg({function!r})")
             sql = f"SELECT {'COUNT(*)' if target is None else sql_agg(target)} AS deger\nFROM veri{where};"

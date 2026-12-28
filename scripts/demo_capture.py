@@ -135,7 +135,23 @@ class Browser:
             raise RuntimeError(f"Kaydırılacak başlık bulunamadı: {text}")
         time.sleep(1.2)
 
+    def settle(self, timeout: float = 30) -> None:
+        """Kenar çubuğu tam açılana ve genişlikler sabitlenene kadar bekler; animasyonun ortasında çekim yapılmaz."""
+        deadline, last, steady = time.time() + timeout, None, 0
+        while time.time() < deadline:
+            widths = self.js("""JSON.stringify(['[data-testid="stSidebar"]', '[data-testid="stMainBlockContainer"]',
+                ...['stDataFrame', 'stPlotlyChart'].map(id => `[data-testid="${id}"]`)].map(query =>
+                    [...document.querySelectorAll(query)].map(node => Math.round(node.getBoundingClientRect().width))))""")
+            sidebar = (json.loads(widths)[0] or [0])[0]
+            steady = steady + 1 if widths == last and sidebar >= 200 else 0
+            if steady >= 4:
+                return
+            last = widths
+            time.sleep(0.3)
+        raise TimeoutError(f"Sayfa düzeni oturmadı (genişlikler: {last}).")
+
     def shot(self, name: str) -> Image.Image:
+        self.settle()
         data = self.send("Page.captureScreenshot", format="png")["data"]
         image = Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
         if (twin := self.taken.setdefault(image.tobytes(), name)) != name:
@@ -155,6 +171,8 @@ def _chrome() -> str:
 def capture() -> list[tuple[Image.Image, int]]:
     browser = Browser(json.loads(_wait_http(f"http://127.0.0.1:{DEBUG_PORT}/json", 30))[0]["webSocketDebuggerUrl"])
     browser.send("Page.enable")
+    browser.send("Page.bringToFront")
+    browser.send("Emulation.setFocusEmulationEnabled", enabled=True)  # arka plandaki sekmede animasyonlar yavaşlar
     browser.send("Emulation.setDeviceMetricsOverride", width=WIDTH, height=HEIGHT, deviceScaleFactor=1, mobile=False)
     frames: list[tuple[Image.Image, int]] = []
     browser.send("Page.navigate", url=f"http://localhost:{APP_PORT}/?demo=1")

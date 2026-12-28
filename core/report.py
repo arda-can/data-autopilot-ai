@@ -238,7 +238,8 @@ def build_report(
     if customers is not None and customers.segments:
         top = max(customers.segments, key=lambda item: item.revenue_share)
         headline.append(
-            f"{_int(customers.customers)} müşterinin {_pct(customers.repeat_customer_share)}'i birden fazla işlem yaptı; "
+            f"{_int(customers.customers)} müşteri var; birden fazla işlem yapanların payı "
+            f"{_pct(customers.repeat_customer_share)}, "
             f"gelirin en büyük payı ({_pct(top.revenue_share)}) “{top.segment}” segmentinde."
         )
     timeseries = result.timeseries.summary if result.timeseries is not None else None
@@ -284,7 +285,7 @@ def build_report(
             segment = next((item for item in customers.segments if item.segment == name), None)
             if segment is not None and segment.revenue_share >= 0.05:
                 recommendations.append(
-                    f"“{name}” segmentinde {_int(segment.customers)} müşteri gelirin {_pct(segment.revenue_share)}'ini "
+                    f"“{name}” segmentinde {_int(segment.customers)} müşteri gelirin {_pct(segment.revenue_share)} kadarını "
                     f"oluşturuyor (ortalama {_dec(segment.recency_days, 0)} gündür işlem yok). {segment.action}"
                 )
     if before.mükerrer_satır_sayısı:
@@ -330,7 +331,7 @@ def build_report(
         )
     if timeseries is not None and not timeseries.beats_baseline:
         recommendations.append(
-            "Zaman serisi tahmini naif yöntemi anlamlı biçimde geçemedi; planlamada yalnızca kaba yön göstergesi "
+            "Zaman serisi tahmini basit yöntemleri anlamlı biçimde geçemedi; planlamada yalnızca kaba yön göstergesi "
             "olarak kullanılmalı."
         )
     if model and model.leakage_warnings:

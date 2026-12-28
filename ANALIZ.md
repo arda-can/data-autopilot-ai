@@ -16,7 +16,7 @@ Bir CSV/Excel dosyası ya da `data/` klasöründeki birbirine bağlı tablolar v
 - Türkçe sorulara filtre ve tarih kırılımıyla cevap verir, her cevabın eşdeğer pandas ve SQL kodunu gösterir;
 - bunların tümünü HTML ve PDF yönetici raporuna koyar.
 
-**Test ve CI:** 627 test (pytest), bunların 15'i Streamlit AppTest ile uçtan uca arayüz testi (çoğu `tests/test_app_e2e.py`). GitHub Actions `main`'e her push'ta ve her pull request'te Python 3.13 ile iki paralel grupta (arayüz, diğer) çalıştırır; PDF metin testi için `poppler-utils` kurulur. Bağımlılık sürümleri `requirements.txt` içinde sabit.
+**Test ve CI:** 742 test (pytest), bunların 17'si Streamlit AppTest ile uçtan uca arayüz testi (çoğu `tests/test_app_e2e.py`). GitHub Actions `main`'e her push'ta ve her pull request'te Python 3.13 ile iki paralel grupta (arayüz, diğer) çalıştırır; PDF metin testi için `poppler-utils` kurulur. Bağımlılık sürümleri `requirements.txt` içinde sabit.
 
 ## 2. Güncel mimari
 
@@ -77,7 +77,7 @@ flowchart TD
 | Y2 — pandas 3 dtype, sürümsüz bağımlılıklar | ✅ | `is_text_series`; sürümler sabit |
 | Y3 — "id" alt dizesi | ✅ | `is_identifier_name`, kelime eşleşmesi |
 | Y4 — LLM planına korkuluk ve hata görünürlüğü | ◐ | JSON yolu düzeltildi, hatalar ve plan kaynağı görünür, veri koruma kontrolü var; Gemini gerçek anahtarla test edilmedi (sahte SDK testleri var) |
-| Y5 — test, git, README, CI | ✅ | 627 test, GitHub Actions |
+| Y5 — test, git, README, CI | ✅ | 742 test, GitHub Actions |
 | Y6 — yanıltıcı AutoML sonuçları | ✅ | Taban model, çapraz doğrulamayla seçim, ayrı test, zaman bölmesi, tahmin anı, sızıntı uyarısı |
 | O1 — alan kuralları | ✅ | `core/rules.py`: altı sınırlı kural türü, veriden öneri, Gemini önerisi (şema + veri doğrulaması), ihlal indirme |
 | O2 — audit örnekleri | ✅ | Değişen satırlardan, satır numaralarıyla |
@@ -109,13 +109,26 @@ flowchart TD
 - *Hesap ve sunum:* "kümülatif" müşteri değeri eğrisi ay ilerledikçe düşebiliyordu; grafik bulguları ölçüm içermeyen kalıp cümlelerdi; tablolarda sayılar metin gibi sıralanıyordu; adında `$` geçen sütunlar formüle dönüşüyordu; karşılaştırılamayan sütunun PSI değeri 0 görünüyordu.
 - *Gemini:* varsayılan model `gemini-2.5-flash` 1 Aralık 2026'da kapatıldı ([Google duyurusu](https://ai.google.dev/gemini-api/docs/deprecations)); yerine `gemini-3.5-flash-lite` kullanılıyor ve `AUTOPILOT_GEMINI_MODEL` ortam değişkeniyle değiştirilebiliyor.
 
+**28 Aralık 2026 turu** (uygulama daha önce hiç görmediği altı alanda sınandı: personel, sensör, banka, emlak, öğrenci, hastane; sonuçlar bilinen doğrularla karşılaştırıldı):
+
+- *Olmayan döngü:* rastgele serilerin %93–100'ünde "haftalık/yıllık döngü" bulunuyor, her birinde yaklaşık 5 "olağan dışı gün" bildiriliyordu; STL ayrıştırması kısa serinin gürültüsünü döngü sayıyordu. `core/decompose.py` döngüyü regresyonla ölçüp F testinden geçiriyor. Rastgele serilerde yanlış döngü çoğunlukla %0–2, en kötü durumda (öz ilişkili haftalık seri) %7; gerçek döngüler yeterli geçmişte en az %88 oranında bulunuyor, yalnızca 28 aylık veride bu oran %40'a iniyor.
+- *Yanlış ölçü:* sıcaklık ve nem toplanıyor, düzenli aralıkla kayıt atan sensörde sabit kayıt sayısı tahmin ediliyordu. Ortalaması alınacak ölçüler adından tanınıyor; düzenli kayıtlarda ana ölçü analiz ediliyor.
+- *Kolay rakip:* tahmin yalnızca mevsimsel naif yöntemle kıyaslanıyordu; artık üç basit yöntemin en iyisiyle kıyaslanıyor.
+- *Hedef önerisi:* `Attrition` yerine `JobSatisfaction`, `Outcome` yerine `Pregnancies` öneriliyordu; olay adları ve evet/hayır sütunları tanınıyor.
+- *Dengesiz sınıf:* nadir ama tam ayrışan bir sınıf "tahmin edilemiyor" diye bildiriliyordu. En sık sınıf %90'ı geçince seçim ve hüküm Macro F1 ile yapılıyor; Model sayfası sınıf bazında başarıyı gösteriyor.
+- *Yanlış müşteri:* müşterisi olmayan tablolarda Müşteri sayfası cihazları "müşteri" sayıp rapora yazıyordu; artık sütunlar seçilmeden analiz yapılmıyor. Kişi adları A/B testinde ölçü olarak önerilmiyor.
+- *Eşit olmayan dönemler:* "Neden değişti?" kısa geçmişte 1 günü 60 günle karşılaştırabiliyordu; varsayılan dönemler eşitlendi, gün sayıları farklıysa günlük ortalama da yazılıyor.
+- *Sohbet, üçüncü tur:* iki tarih arasındaki süre ("ortalama teslim süresi"), hafta sonu/içi, haftanın günleri, dönem başına ortalama ("günde ortalama kaç sipariş"; kaydı olmayan günler dahil) ve "siparişlerin yüzde kaçı iade edildi" soruları eklendi. "Günlük ortalama ciro" önceden sipariş başına ortalamayı gösteriyordu, "ciro" tek başına toplam değil ortalama veriyordu. 224 sorunun gösterilen SQL'i bir kez DuckDB'de çalıştırıldı; hepsi uygulamanın cevabıyla aynı.
+- *Bağımlılık:* uygulama artık statsmodels kullanmıyor; paket yalnızca testlerdeki karşılaştırmalar için `requirements-dev.txt` içinde.
+
 ## 4. Açık konular ve yol haritası
 
 **Bilinen sınırlar**
 
 - Sızıntı uyarısı sezgiseldir ve zamansal sırayı bilemez; kullanıcı "tahmin anı" ayarlarıyla düzeltir (bilinmeyen sütunu çıkarır ya da bilindiğini onaylar).
 - AutoML tek tabloda en fazla 10.000 satırlık örneklemle eğitilir; rapor bunu belirtir.
-- Gösterilen SQL PostgreSQL söz dizimidir; tarih ve medyan dışındaki işlemler testte SQLite'ta pandas ile karşılaştırılır.
+- Gösterilen SQL PostgreSQL söz dizimidir; tarih ve medyan dışındaki işlemler testte SQLite'ta pandas ile karşılaştırılır, tarihli ve medyanlı olanlar elle DuckDB'de denendi (28 Aralık).
+- Döngü testi az geçmişte temkinlidir: iki yıldan biraz uzun aylık veride gerçek bir yıllık döngüyü her zaman bulamaz.
 - Gemini yolu gerçek anahtarla doğrulanmadı.
 - `core/ets.py` ile statsmodels karşılaştırma testi, statsmodels'in yüklenebildiği ortamda (ör. CI) çalışır; Smart App Control açık makinede atlanır.
 

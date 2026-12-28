@@ -375,7 +375,8 @@ def suggest_rules(frame: pd.DataFrame) -> list[DataRule]:
                                             source="öneri", reason="Adı telefon sütununa işaret ediyor."))
             elif not is_identifier_name(column) and present.nunique() <= 15 and rows >= 50:
                 rare, core = _rare_and_core(present.astype(str))
-                if rare and sum(present.astype(str).isin(rare)) <= 0.02 * len(present):
+                # Tek değer kalıyorsa seyrek olan yazım hatası değil, olayın kendisidir ("OK" / "ALARM").
+                if rare and len(core) >= 2 and sum(present.astype(str).isin(rare)) <= 0.02 * len(present):
                     suggestions.append(DataRule(
                         kind="izinli_değerler", column=name, values=sorted(map(str, core)), source="öneri",
                         reason=f"{len(core)} değer kayıtların büyük kısmını oluşturuyor; {len(rare)} değer çok seyrek "

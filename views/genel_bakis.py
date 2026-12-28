@@ -168,7 +168,8 @@ question = st.text_input(
 )
 st.caption(
     "Koşul ve zaman kırılımı da sorulabilir: “İstanbul için ortalama tutar”, "
-    "“2025'te aylık sipariş sayısı”, “iade oranı kanala göre nasıl”, “en çok sipariş veren 5 şehir”."
+    "“2025'te aylık sipariş sayısı”, “iade oranı kanala göre nasıl”, “en çok sipariş veren 5 şehir”, "
+    "“ortalama teslim süresi”, “hafta sonu günde ortalama kaç sipariş”."
 )
 if st.button("Soruyu Analiz Et", key="autopilot_chat_button"):
     try:

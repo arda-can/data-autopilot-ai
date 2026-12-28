@@ -177,6 +177,9 @@ def transactions_from(frame: pd.DataFrame, columns: CustomerColumns) -> tuple[pd
     for column in (columns.customer, columns.date, columns.amount, columns.order):
         if column is not None and column not in frame.columns:
             raise ValueError(f"“{column}” sütunu veride yok.")
+    chosen = [column for column in (columns.customer, columns.date, columns.amount, columns.order) if column is not None]
+    if len(set(chosen)) < len(chosen):
+        raise ValueError("Müşteri, tarih, tutar ve sipariş numarası için farklı sütunlar seçilmeli.")
     if not pd.api.types.is_datetime64_any_dtype(frame[columns.date]):
         raise ValueError(f"“{columns.date}” tarih sütunu değil.")
     if not pd.api.types.is_numeric_dtype(frame[columns.amount]):

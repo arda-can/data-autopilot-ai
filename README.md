@@ -43,10 +43,10 @@ Ekran görüntüleri: [`docs/ekranlar/`](docs/ekranlar/).
 - **Neden değişti?** Sayım, toplam, ortalama ya da oranın iki dönem arasındaki değişimi boyut değerlerinin katkılarına tam olarak ayrıştırılır; katkıların toplamı değişime eşittir. Ortalamalarda karma etkisi ile grup içi değişim ayrı gösterilir. Boyutlar "değişim eşit yayılsaydı" beklentisinden sapmaya göre sıralanır.
 - **Müşteri analizi.** RFM (eşit değerler aynı skoru alır), kohort tutundurma ve edinimden sonraki N ayı tamamen gözlenmiş müşterilerle tarihsel değer; tanımlar ekranda yazılı.
 - **A/B testi.** Atama müşteri bazındaysa analiz müşteri düzeyinde yapılır; aynı müşterinin siparişleri bağımsız sayılmaz. Anlamsız sonuçta yakalanabilir en küçük fark ve gereken örneklem söylenir. İstatistikler testlerde statsmodels ile çapraz doğrulanır.
-- **AutoML.** Çapraz doğrulamayla seçim, seçime katılmayan test bölmesi, zamana göre bölme, "tahmin anı" ayarları, sızıntı uyarısı, kısmi bağımlılık ve what-if.
-- **Zaman serisi ve dönem karşılaştırması.** Trend, haftalık/yıllık döngü, olağan dışı dönemler ve aralıklı tahmin (naif tahmine karşı geriye dönük test); iki dönem ya da iki dosya arasında PSI ile trafik ışığı.
+- **AutoML.** Çapraz doğrulamayla seçim, dengesiz sınıflarda Macro F1 ve sınıf bazında başarı tablosu, seçime katılmayan test bölmesi, zamana göre bölme, "tahmin anı" ayarları, sızıntı uyarısı, kısmi bağımlılık ve what-if.
+- **Zaman serisi ve dönem karşılaştırması.** Trend, haftalık/yıllık döngü (rastgele dalgalanmadan ayırt eden bir testle), olağan dışı dönemler ve aralıklı tahmin (en iyi basit yönteme karşı geriye dönük test); sıcaklık ve puan gibi ölçüler toplanmaz, ortalaması alınır; iki dönem ya da iki dosya arasında PSI ile trafik ışığı.
 - **Çoklu tablo.** `data/` içindeki tabloların ortak anahtarları bulunur; satır sayısını koruyan, onaylı bir planla tek tabloya getirilir.
-- **Şeffaf sohbet.** "İstanbul için 2025'te aylık toplam tutar", "en çok sipariş veren 5 şehir", "iade oranı kanala göre nasıl" gibi sorular; her cevabın altında eşdeğer pandas ve SQL.
+- **Şeffaf sohbet.** "İstanbul için 2025'te aylık toplam tutar", "en çok sipariş veren 5 şehir", "iade oranı kanala göre nasıl", "ortalama teslim süresi", "hafta sonu günde ortalama kaç sipariş" gibi sorular; her cevabın altında eşdeğer pandas ve SQL.
 - **API anahtarı olmadan da çalışır.** Anahtar yoksa kurallı yerel planlayıcı devreye girer.
 
 ## Kurulum
@@ -87,7 +87,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-627 test; bunların 15'i Streamlit AppTest ile uçtan uca arayüz testidir. Testler sentetik veriyle çalışır ve API anahtarı kullanmaz: Gemini yolları sahte SDK yanıtlarıyla sınanır.
+742 test; bunların 17'si Streamlit AppTest ile uçtan uca arayüz testidir. Testler sentetik veriyle çalışır ve API anahtarı kullanmaz: Gemini yolları sahte SDK yanıtlarıyla sınanır.
 
 README'deki GIF ve ekran görüntüleri `scripts/demo_capture.py` ile yeniden üretilir: yerel sunucuyu başlatır, Chrome'u başsız açıp demo akışını gezer.
 
@@ -121,6 +121,7 @@ core/automl.py       Sızıntısız model karşılaştırması
 core/chat.py         Sorgu planını çalıştırır (+ pandas/SQL karşılığı)
 core/chat_parser.py  Türkçe soru → yapılandırılmış sorgu (API anahtarı olmadan)
 core/timeseries.py   Zaman serisi: trend, mevsimsellik, anomali, tahmin
+core/decompose.py    Trend, döngü ve kalan ayrıştırması; döngünün rastgele olup olmadığının testi
 core/ets.py          Üstel düzeltme (ETS) modeli: kesin en çok olabilirlik, tahmin aralığı
 core/drift.py        Dönem karşılaştırması: şema, eksik oranı, PSI
 core/relations.py    Çoklu tablo: anahtar keşfi ve güvenli birleştirme

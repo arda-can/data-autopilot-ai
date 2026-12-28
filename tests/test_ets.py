@@ -127,15 +127,15 @@ def test_constant_series_and_short_series() -> None:
         fit_ets(np.array([1.0, np.nan, 3.0, 4.0, 5.0, 6.0]), trend=False)
 
 
-def test_forecasting_does_not_load_the_statespace_binaries() -> None:
-    """Regresyon: Akıllı Uygulama Denetimi bu modüllerden birini engelleyince tarih sütunlu her veri çöküyordu."""
+def test_forecasting_works_without_statsmodels() -> None:
+    """Regresyon: Akıllı Uygulama Denetimi statsmodels'in bir modülünü engelleyince tarih sütunlu her veri çöküyordu."""
     code = (
         "import sys, numpy as np, pandas as pd\n"
+        "sys.modules['statsmodels'] = None\n"
         "from core.timeseries import TimeSeriesEngine\n"
         "days = pd.date_range('2024-01-01', periods=120)\n"
         "frame = pd.DataFrame({'tarih': np.repeat(days, 5 + days.dayofweek)})\n"
         "assert len(TimeSeriesEngine().analyze(frame).summary.forecast) > 0\n"
-        "assert not [name for name in sys.modules if name.startswith('statsmodels.tsa.statespace')]\n"
     )
     outcome = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=120)
     assert outcome.returncode == 0, outcome.stderr[-2000:]

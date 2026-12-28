@@ -24,20 +24,21 @@ import pandas as pd
 from pydantic import BaseModel, Field
 
 from core.columns import (
-    POSITIVE_VALUES, fold, has_token, is_geo_coordinate_name, is_identifier_column, is_identifier_name, is_key_like,
+    POSITIVE_VALUES, fold, has_token, is_averaged_name, is_geo_coordinate_name, is_identifier_column, is_identifier_name, is_key_like,
     is_person_name_column, parse_numeric_text, value_text, vocabulary,
 )
 from core.customers import CUSTOMER_WORDS, ORDER_WORDS, amount_columns
 from core.formatting import integer_tr
 from core.metadata import MetadataGenerator
 
-Operator = Literal["==", "!=", ">", ">=", "<", "<=", "in", "is_null", "not_null"]
-TimeGrain = Literal["day", "week", "month", "year"]
+Operator = Literal["==", "!=", ">", ">=", "<", "<=", "in", "is_null", "not_null", "weekend", "workday"]
+PeriodGrain = Literal["day", "week", "month", "year"]
+TimeGrain = Literal["day", "week", "month", "year", "weekday"]  # weekday: haftanın günleri (Pazartesi … Pazar)
 AggFunc = Literal["mean", "sum", "count", "min", "max", "median", "nunique", "share"]
 
 AGG_TR = {"mean": "ortalama", "sum": "toplam", "count": "kayıt sayısı", "min": "en düşük", "max": "en yüksek",
           "median": "medyan", "nunique": "farklı değer sayısı", "share": "oran"}
-GRAIN_LABELS = {"day": "gün", "week": "hafta", "month": "ay", "year": "yıl"}
+GRAIN_LABELS = {"day": "gün", "week": "hafta", "month": "ay", "year": "yıl", "weekday": "haftanın günü"}
 _MAX_FILTER_CATEGORIES = 50
 _MAX_GROUP_VALUES = 50
 
@@ -45,7 +46,7 @@ _MAX_GROUP_VALUES = 50
 class QueryFilter(BaseModel):
     """Tek bir filtre koşulu. Değerler metin olarak taşınır, sütun tipine göre çevrilir.
 
-    `is_null` / `not_null` (boş / dolu) değer almaz.
+    `is_null` / `not_null` (boş / dolu) ve tarih sütununda `weekend` / `workday` (hafta sonu / hafta içi) değer almaz.
     """
 
     column: str
@@ -71,6 +72,11 @@ class StructuredDataQuery(BaseModel):
     filters: list[QueryFilter] = Field(default_factory=list)
     time_col: str | None = None
     time_grain: TimeGrain | None = None
+    # Süre: target_col tarihi ile bu tarih arasındaki takvim günü ("ortalama teslim süresi").
+    since_col: str | None = None
+    # "Günde ortalama kaç sipariş", "aylık ortalama ciro": dönem başına sayım/toplamların ortalaması; time_col
+    # aralığındaki kaydı olmayan dönemler sıfır sayılır.
+    per_grain: PeriodGrain | None = None
     explanation: str
 
 
@@ -151,6 +157,13 @@ _NUMBER = r"(\d+(?:[.,]\d+)*)"
 _CURRENCY = r"(?:tl|₺|try|lira|usd|dolar|\$|eur|euro|avro|€)"
 _UNIT = rf"(?:\s*({_CURRENCY}|%|[a-z]{{2,14}}))??"
 _ABLATIVE = r"\s*['’]?\s*(?:[iu]?n?[dt][ae]n)"
+# Tarih sütunu adlarında ayırt edici olmayan kelimeler ve Türkçe soruda İngilizce karşılıkları
+_DATE_WORDS = {"tarih", "tarihi", "date", "time", "timestamp", "datetime", "zaman", "zamani", "at", "on"}
+_DATE_SYNONYMS = {"deliver": "teslim", "delivered": "teslim", "delivery": "teslim", "order": "siparis",
+                  "purchase": "siparis", "ship": "kargo", "shipped": "kargo", "shipping": "kargo", "estimated": "tahmini"}
+_BIRTH = vocabulary("doğum", "birth", "birthday", "dob")
+_TOTAL_WORDS = r"\b(?:ciro|hasilat)[a-z]*\b"  # tanımı gereği toplam olan ölçüler
+_PER_GRAIN = {"gun": "day", "hafta": "week", "ay": "month", "yil": "year"}
 _RELATIVE = {"gun": "days", "hafta": "weeks", "ay": "months", "yil": "years"}
 
 _AGG_WORDS: tuple[tuple[str, AggFunc], ...] = (
@@ -162,16 +175,12 @@ _SUPERLATIVE = re.compile(
 )
 _ASCENDING = {"dusuk", "az", "kucuk", "kotu", "kisa", "ucuz"}
 _GRAINS = (
+    ("weekday", r"haftanin\s+(?:hangi\s+gun(?:u|unde|leri(?:nde)?)|gunleri(?:n?e\s+gore|\s+bazinda|nde)?)"),
     ("day", r"gunluk|gun\s+gun|gunler(?:in)?e\s+gore|gun\s+bazinda|hangi\s+gun(?:ler)?(?:de)?"),
     ("week", r"haftalik|haftalar(?:in)?a\s+gore|hafta\s+bazinda|hangi\s+hafta(?:lar)?(?:da)?"),
     ("month", r"aylik|ay\s+ay|aylar(?:in)?a\s+gore|ay\s+bazinda|hangi\s+ay(?:lar)?(?:da)?|zamanla|zaman\s+icinde"
               r"|trend(?:i|in|ini|inde|ler|leri)?"),  # "Trendyol" bir kanal adıdır
     ("year", r"yillik|yil\s+yil|yillar(?:in)?a\s+gore|yil\s+bazinda|hangi\s+yil(?:lar)?(?:da)?"),
-)
-# Toplamı anlamsız olan ölçüler: "en yüksek puanlı şehir" puanların toplamına değil ortalamasına bakar.
-_AVERAGED = vocabulary(
-    "puan", "puanı", "skor", "skoru", "score", "rating", "oran", "oranı", "rate", "ratio", "yüzde", "yaş", "yaşı",
-    "age", "fiyat", "fiyatı", "price", "sıcaklık", "temperature", "süre", "süresi", "duration", "hız", "nem",
 )
 _REVENUE_WORDS = ("ciro", "gelir", "hasilat", "kazanc", "kazandiran", "satis", "harcama", "harcayan")
 _REVENUE_VERB = r"\b(?:harca|kazan)[a-z]+\b"  # "en çok harcamış", "en çok kazandırmış"
@@ -643,6 +652,94 @@ class QuestionParser:
         self._add_period(column, first.first, last.after)
         self._consume(periods[0].start, tail.end() if tail else periods[-1].end)
 
+    def _weekday_filter(self) -> None:
+        """"hafta sonu verilen", "hafta içi", "hafta sonu hariç"."""
+        found = list(re.finditer(
+            rf"\bhafta\s*(sonu|ici)(?:l[ae]r[iu]?)?(?:n?[dt][ae](?:ki)?|n[iu]n)?\b({_NEGATION})?", self.remaining,
+        ))
+        if not found:
+            return
+        shown = self.question[found[0].start():found[0].end()]
+        if not self.dates:
+            raise ValueError(f"“{shown}” koşulu uygulanamadı: veride tarih sütunu yok.")
+        kinds = {(match.group(1) == "sonu") != bool(match.group(2)) for match in found}
+        if len(kinds) > 1:
+            raise ValueError("Hafta içi ve hafta sonu tek soruda birlikte hesaplanamıyor; ikisini ayrı ayrı sorun ya da "
+                             "kırılım isteyin (ör. “haftanın günlerine göre toplam tutar”).")
+        self.filters.append(QueryFilter(column=self._time_column(), operator="weekend" if kinds.pop() else "workday"))
+        for match in found:
+            self._consume(*match.span())
+
+    def _duration(self) -> tuple[str, str] | None:
+        """"ortalama teslim süresi", "siparişler kaç günde teslim ediliyor" → (başlangıç, bitiş) tarih sütunları."""
+        text = self.remaining
+        asked = re.search(r"\bkac\s+(?:is\s+)?gun(?:de|dur|u|unde)?\b(?!\s+bir\b)", text)
+        lasting = list(re.finditer(
+            r"\barasi(?:nda(?:ki)?)?\b|\b(?:sur|gec)(?:[iu]yor|[ae]r|m[iu]s|[ae]n|[dt][iu])[a-z]*\b", self.text))
+        if asked and not (lasting or asked.group().endswith("de") or re.search(r"\b(?:ortalama|medyan|ortanca|en)\b", text)):
+            asked = None  # "kaç gün teslimat yapıldı" gün sayımıdır, süre değil
+        named = re.search(r"\bsure(?:ler)?(?:s?i)?(?:n?[iu]n|n?[dt]e|n?e|ni|d[iu]r)?\b", text)
+        if not asked and not named:
+            return None
+        own = next((m for m in self._mentions(self.numeric, text)
+                    if has_token(m.column, vocabulary("süre", "süresi", "gün", "day", "days", "duration"))), None)
+        if own:  # süre zaten bir sütunda yazılı
+            if asked:
+                self._consume(*asked.span())
+            return None
+        shown = self.question[(asked or named).start():(asked or named).end()]
+        if len(self.dates) < 2:
+            raise ValueError(f"“{shown}” hesaplanamadı: süre için iki tarih sütunu gerekir, veride {len(self.dates)} tane var.")
+        if asked and re.search(r"\bis\s+gun", asked.group()):
+            raise ValueError("İş günü hesabı desteklenmiyor; “kaç gün” takvim günüyle hesaplanır.")
+
+        def days(first: str, second: str) -> pd.Series:
+            """Aynı kayıtta iki tarih arasındaki gün; sıra sütun ortancasından değil buradan okunur."""
+            return (self.frame[second].dt.normalize() - self.frame[first].dt.normalize()).dt.days.dropna()
+
+        chosen = list(dict.fromkeys(mention.column for mention in self._mentions(self.dates, self.text)))
+        spans: list[tuple[int, int]] = []
+        if len(chosen) < 2:
+            matched: dict[str, dict[str, tuple[int, int]]] = {}
+            for column in self.dates:
+                tokens = {_DATE_SYNONYMS.get(token, token) for token in _column_tokens(column)} - _DATE_WORDS
+                hits = {token: match.span() for token in tokens if len(token) >= 4
+                        and (match := re.search(rf"\b{re.escape(token)}[a-z]*", self.text))}
+                if tokens and len(hits) == len(tokens) or column in chosen:
+                    matched[column] = hits
+            # "tahmini teslim süresi": `teslim_tarihi` daha az kelimeyle eşleştiği için elenir.
+            chosen = [column for column, hits in matched.items()
+                      if column in chosen or not any(set(hits) < set(other) for other in matched.values())]
+            spans = [span for column in chosen for span in matched[column].values()]
+        if not chosen and len(self.dates) == 2:
+            chosen = list(self.dates)
+        if len(chosen) == 1:
+            # Başlangıç: ana tarih sütunu (ilk sütun) ya da bitişten önce gelen tek tarih; belirsizse sorulur.
+            earlier = [column for column in self.dates if column != chosen[0] and not has_token(column, _BIRTH)
+                       and len(gap := days(column, chosen[0])) and gap.median() >= 0]
+            if len(earlier) == 1 or self.dates[0] in earlier:
+                chosen.append(earlier[0])
+        if len(chosen) != 2:
+            raise ValueError(
+                f"“{shown}” için hangi iki tarihin kullanılacağı anlaşılamadı. Tarih sütunlarının adını yazın "
+                f"(ör. “{self.dates[0]} ile {self.dates[-1]} arasında ortalama kaç gün var”). Tarihler: {', '.join(self.dates)}."
+            )
+        for span in [*spans, *(match.span() for match in (asked, named, *lasting) if match)]:
+            self._consume(*span)
+        for mention in self._mentions(self.dates, self.text):
+            self._consume(mention.start, mention.end)
+        start, end = chosen
+        gap = days(start, end)
+        if gap.empty:
+            raise ValueError(f"“{start}” ve “{end}” tarihlerinin ikisi de dolu olan kayıt yok; süre hesaplanamadı.")
+        if (gap.median(), gap.mean()) < (0, 0):
+            start, end, gap = end, start, -gap
+        self.notes.append(f"Süre, “{start}” tarihinden “{end}” tarihine kadar geçen takvim günüdür; "
+                          "tarihlerden biri boş olan kayıt hesaba girmez.")
+        if (gap < 0).any():
+            self.notes.append(f"Verinin tamamında {integer_tr(int((gap < 0).sum()))} kayıtta “{end}” daha erken olduğu için süre eksidir.")
+        return start, end
+
     def _month_without_year(self, column: str, text: str) -> None:
         match = re.search(rf"\b({_MONTH})(?=(?:\s+ay[a-z]*|['’]?[dt]a(?:ki)?)\b)", text)
         if not match:
@@ -665,8 +762,9 @@ class QuestionParser:
         values = value_text(self.frame[column]).dropna().unique()
         return next((value for value in values if value in POSITIVE_VALUES), None) if len(values) == 2 else None
 
-    def _flag_filters(self) -> None:
-        """`iade_edildi` gibi evet/hayır sütunları: "iade edilen", "iade edilmeyen" siparişler."""
+    def _flag_mentions(self, past: bool = False) -> list[tuple[int, int, str, str]]:
+        """`iade_edildi` gibi evet/hayır sütunları: "iade edilen", "iade edilmeyen" (`past` ile "iade edildi" de)."""
+        found = []
         for column in self.categorical:
             tokens = _column_tokens(column)
             verb = re.fullmatch(r"([a-z]{3,})[dt][iu]", tokens[-1]) if len(tokens) > 1 else None
@@ -675,15 +773,20 @@ class QuestionParser:
                 continue
             subject = r"[\s_\-]+".join(_word_pattern(token) for token in tokens[:-1])
             match = re.search(
-                rf"(?<![0-9a-z]){subject}\s+(?:{verb.group(1)}(?:(m[ae])(?:y[ae]n|m[iu]s|d[iu])|(?:[ae]n|m[iu]s|[iu]yor))[a-z]{{0,5}}"
+                rf"(?<![0-9a-z]){subject}\s+(?:{verb.group(1)}(?:(m[ae])(?:y[ae]n|m[iu]s|d[iu])|(?:[ae]n|m[iu]s|[iu]yor{'|[dt][iu]' if past else ''}))[a-z]{{0,5}}"
                 rf"|(olmayan){_PLURAL}|olan{_PLURAL})\b",
                 self.remaining,
             )
             if match:
                 values = value_text(self.frame[column]).dropna().unique()
                 chosen = next(v for v in values if v != positive) if match.group(1) or match.group(2) else positive
-                self.filters.append(QueryFilter(column=column, value=str(chosen)))
-                self._consume(*match.span())
+                found.append((*match.span(), column, str(chosen)))
+        return found
+
+    def _flag_filters(self) -> None:
+        for start, end, column, value in self._flag_mentions():
+            self.filters.append(QueryFilter(column=column, value=value))
+            self._consume(start, end)
 
     def _value_mentions(self) -> list[tuple[int, int, str, tuple[str, ...], bool]]:
         """Soruda geçen kategori değerleri: (başlangıç, bitiş, sütun, aynı yazılan değerler, olumsuz mu).
@@ -838,6 +941,33 @@ class QuestionParser:
 
     # --- Ölçü, grup ve işlem -------------------------------------------------------------------
 
+    def _share_of_records(self) -> tuple[str, str] | None:
+        """"siparişlerin yüzde kaçı iade edildi", "iade edilen siparişlerin oranı" → (sütun, değer)."""
+        text = self.remaining
+        records = r"\b(?:siparis|satis|kayit|islem)[a-z]*\s+"
+        asked = re.search(rf"(?:{records})?\byuzde\s+kac(?:i|idir)?\b", text)
+        named = re.search(rf"{records}(?:orani|yuzdesi|payi)\b", text)
+        phrase = asked or named
+        if not phrase or asked and re.search(r"\bmusteri[a-z]*\s*$", text[:asked.start()]):
+            return None  # "müşterilerin yüzde kaçı": kayıt oranı müşteri oranı değildir
+        mentions = [(start, end, column, (value,)) for start, end, column, value in self._flag_mentions(past=True)]
+        mentions += [mention[:4] for mention in self._value_mentions() if not mention[4]]
+        if asked:
+            chosen = min((m for m in mentions if m[0] >= asked.end()), default=None, key=lambda m: m[0])
+        else:
+            chosen = next((m for m in mentions if m[1] <= named.start() and not text[m[1]:named.start()].strip()), None)
+        if chosen is None:
+            return None
+        start, end, column, values = chosen
+        self._consume(*phrase.span())
+        self._consume(start, end)
+        self._note_variants(values)
+        return column, values[0]
+
+    def _note_variants(self, values: tuple[str, ...]) -> None:
+        if len(values) > 1:
+            self.notes.append(f"Yalnızca “{values[0]}” yazımı sayıldı; veride başka yazımları da var ({', '.join(values[1:])}).")
+
     def _share(self) -> tuple[str, str] | None:
         """"iade oranı", "iptal oranı", "kredi kartı payı" → (sütun, değer)."""
         text = self.remaining
@@ -847,8 +977,7 @@ class QuestionParser:
         for start, end, column, values, is_negative in self._value_mentions():
             if not is_negative and end <= match.start() and not text[end:match.start()].strip():
                 self._consume(start, match.end())
-                if len(values) > 1:
-                    self.notes.append(f"Yalnızca “{values[0]}” yazımı sayıldı; veride başka yazımları da var ({', '.join(values[1:])}).")
+                self._note_variants(values)
                 return column, values[0]
         words = [(m.start(), m.group()) for m in re.finditer(r"[a-z]+", text[:match.start()])][-2:]
         for column in self.columns:
@@ -872,7 +1001,8 @@ class QuestionParser:
         duration = re.search(rf"\bkac\s+(?:{extra}\s+)*(?:gun|hafta|ay|yil|saat|dakika)[a-z]{{0,4}}\b", text)
         if duration:
             raise ValueError(
-                f"“{self.question[duration.start():duration.end()]}” hesaplanamadı: iki tarih arasındaki süre sohbette desteklenmiyor."
+                f"“{self.question[duration.start():duration.end()]}” hesaplanamadı: süreler yalnızca gün olarak hesaplanır "
+                "(ör. “ortalama teslim süresi kaç gün”)."
             )
         if re.search(rf"\bkac\s+{_CURRENCY}(?![a-z])", text):
             return None  # "kaç lira ciro": sayım değil tutar
@@ -1024,7 +1154,7 @@ class QuestionParser:
         if query.operation in ("correlation", "describe"):
             used = set(self.columns)
         else:
-            used = {query.group_col, query.target_col, query.time_col, *(item.column for item in query.filters)} - {None}
+            used = {query.group_col, query.target_col, query.time_col, query.since_col, *(item.column for item in query.filters)} - {None}
         spans = self._unexplained(sorted(used | self.noted))
         broken = re.search(r"([0-9a-z_'’]+)\s+(?:gore|bazinda|bazli|basina)\b", self.text)
         if broken and not (query.group_col or query.time_grain or spans):
@@ -1072,19 +1202,27 @@ class QuestionParser:
         self._null_filters()
         self._numeric_filters()
         self._date_filters()
+        self._weekday_filter()
+        share = self._share_of_records()
         self._flag_filters()
         self._suffix_filters()
+        duration = self._duration()
 
         measure_spans = [(m.start, m.end) for m in self._mentions(self.numeric)]
         grain = None
+        # "günde ortalama kaç sipariş", "ayda ortalama ciro"
+        rate = re.search(r"\b(gun|hafta|ay|yil)(?:da|de)(?=\s+ortalama\b)", self.remaining) if self.dates else None
+        if rate:
+            grain = _PER_GRAIN[rate.group(1)]
+            self._consume(*rate.span())
         if self.dates:
             for name, pattern in _GRAINS:
                 match = re.search(rf"\b(?:{pattern})\b", self.remaining)
-                if match and not any(start <= match.start() < end for start, end in measure_spans):
+                if match and not rate and not any(start <= match.start() < end for start, end in measure_spans):
                     grain = name
                     self._consume(*match.span())
                     break
-        share = self._share()
+        share = share or self._share()
         self._value_filters()
         self._lookup_filters()
 
@@ -1123,23 +1261,45 @@ class QuestionParser:
             ("describe", r"(?:ozet[a-z]*|istatistik[a-z]*|describe)"), ("distribution", r"dagilim[a-z]*"),
         ) if re.search(rf"\b{pattern}\b", text)), None)
 
-        counted = None if share or special == "correlation" else self._counted()
+        counted = None if share or duration or special == "correlation" else self._counted()
         limit_match = re.search(r"(?<![0-9.,])(\d{1,3})(?![0-9]|[.,]\d)", self.remaining)
         limit = max(1, min(int(limit_match.group(1)), 100)) if limit_match else 10
         group, explicit_group = self._group()
-        target = None if counted or special == "correlation" else self._target(bool(superlative))
-        if superlative and superlative.group(1) and group and not (target or counted or share or agg):
+        target = None if counted or duration or special == "correlation" else self._target(bool(superlative))
+        if superlative and superlative.group(1) and group and not (target or counted or share or agg or duration):
             target = self._ranking_measure(superlative.group(1), group)
         if group is None and target and not superlative:
             group = self._numeric_group(target)
             explicit_group = group is not None
+        if limit_match and (superlative or group):
+            self._consume(*limit_match.span())
+        if duration and not rate:
+            return self._duration_query(duration, chosen_agg, group, grain, superlative, ascending, limit, special or share)
+        summed = target in self.numeric and not is_averaged_name(target) and (rate or re.search(_TOTAL_WORDS, self.text))
+        if chosen_agg == "mean" and grain and grain != "weekday" and (counted or summed):
+            unit = GRAIN_LABELS[grain]
+            if group or superlative or share or special:
+                raise ValueError(
+                    f"{unit.capitalize()} başına ortalama tek bir sayı olarak hesaplanıyor; kırılım ya da sıralama eklenemiyor "
+                    "(ör. “İstanbul'da günlük ortalama sipariş sayısı”)."
+                )
+            column = target if summed else self._countable(counted)
+            measure = "sum" if summed else "nunique" if column else "count"
+            label = {"sum": f"toplam {column}", "nunique": f"farklı {column} sayısı", "count": "kayıt sayısı"}[measure]
+            return self._query(
+                "groupby_agg", f"{unit.capitalize()} başına ortalama {label} hesaplanıyor.", target_col=column,
+                agg_func=measure, time_col=self._time_column(), per_grain=grain, filters=self.filters,
+            )
+        if rate:
+            raise ValueError(
+                f"“{self.question[rate.start():rate.end()]} ortalama” yalnızca sayılar ve toplanabilen tutarlar için "
+                "hesaplanıyor (ör. “günde ortalama kaç sipariş”, “ayda ortalama ciro”)."
+            )
         if counted and chosen_agg not in (None, "sum"):
             raise ValueError(
                 f"Sayımın {AGG_TR[chosen_agg]} değeri tek adımda hesaplanamıyor; sayının kendisini isteyin "
                 "(ör. “aylık sipariş sayısı”, “şehirlere göre müşteri sayısı”)."
             )
-        if limit_match and (superlative or group):
-            self._consume(*limit_match.span())
         if limit_match and not superlative and group:
             self.notes.append(f"“{limit_match.group(1)}” sayısı en çok kaç satır gösterileceği olarak yorumlandı.")
 
@@ -1173,11 +1333,7 @@ class QuestionParser:
             target, share_value = share
             measure, label = "share", f"“{target} = {share_value}” oranı"
         elif counted:
-            name, column = counted
-            if column is None and name != "kayıt":
-                self.notes.append(f"“{name}” numarası taşıyan bir sütun olmadığı için kayıtlar sayıldı.")
-            unique = column is not None and self.frame[column].is_unique and self.frame[column].notna().all()
-            target = None if unique else column
+            target = self._countable(counted)
             measure = "nunique" if target else "count"
             label = f"farklı {target} sayısı" if target else "kayıt sayısı"
         elif target is None and chosen_agg is None and (group or grain or not superlative):
@@ -1189,9 +1345,9 @@ class QuestionParser:
             elif superlative and explicit_group:
                 measure = "min" if ascending else "max"  # "şehirlere göre en yüksek harcama"
             else:
-                measure = "mean" if has_token(target, _AVERAGED) else "sum"
+                measure = "mean" if is_averaged_name(target) else "sum"  # "en yüksek puanlı şehir" ortalamaya bakar
                 if special is None and not superlative and group is None and not grain:
-                    measure = "mean"  # "harcama nedir?"
+                    measure = "sum" if re.search(_TOTAL_WORDS, self.text) else "mean"  # "harcama nedir?"
             label = f"{AGG_TR[measure]} {target}"
 
         shared = {**common, "target_col": target, "agg_func": measure, "share_value": share_value}
@@ -1221,6 +1377,35 @@ class QuestionParser:
                                group_col=group, chart_type="pie" if pie else "bar", **common)
         order = (", küçükten büyüğe sıralı" if ascending else ", büyükten küçüğe sıralı") if superlative else ""
         return self._query("groupby_agg", f"{group} bazında {label} gösteriliyor{order}.", group_col=group, **shared)
+
+    def _countable(self, counted: tuple[str, str | None]) -> str | None:
+        """Farklı değerleri sayılacak sütun; None kayıtların sayılması demektir."""
+        name, column = counted
+        if column is None and name != "kayıt":
+            self.notes.append(f"“{name}” numarası taşıyan bir sütun olmadığı için kayıtlar sayıldı.")
+        unique = column is not None and self.frame[column].is_unique and self.frame[column].notna().all()
+        return None if unique else column
+
+    def _duration_query(
+        self, duration: tuple[str, str], chosen_agg: AggFunc | None, group: str | None, grain: TimeGrain | None,
+        superlative: re.Match | None, ascending: bool, limit: int, unsupported: object,
+    ) -> StructuredDataQuery:
+        start, end = duration
+        if unsupported:
+            raise ValueError("Süre için ortalama, medyan, en kısa ve en uzun değer hesaplanabilir; bu hesap desteklenmiyor.")
+        if group and grain:
+            raise ValueError(f"Hem zamana hem “{group}” sütununa göre kırılım birlikte gösterilemiyor; birini seçin.")
+        extreme: AggFunc = "min" if ascending else "max"
+        measure = chosen_agg or (extreme if superlative and not group and not grain else "mean")
+        label = f"{ {'min': 'en kısa', 'max': 'en uzun'}.get(measure, AGG_TR[measure]) } süre (gün)"
+        shared = {"filters": self.filters, "limit": limit, "ascending": ascending, "target_col": end, "since_col": start,
+                  "agg_func": measure}
+        if grain:
+            return self._query("time_trend", f"{GRAIN_LABELS[grain].capitalize()} bazında {label} gösteriliyor.",
+                               chart_type="line", time_col=start, time_grain=grain, **shared)
+        if group:
+            return self._query("groupby_agg", f"{group} bazında {label} gösteriliyor.", group_col=group, **shared)
+        return self._query("groupby_agg", f"Seçilen kayıtlar için {label} hesaplanıyor.", **shared)
 
     def _time_column(self) -> str:
         used = next((item.column for item in self.filters if item.column in self.dates), None)

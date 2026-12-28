@@ -32,6 +32,7 @@ MetricKind = Literal["sayım", "toplam", "ortalama", "oran"]
 MAX_GROUPS = 50
 MIN_GROUP_ROWS = 30
 MAX_FILL_CHANGE = 0.3  # doluluğu dönemler arasında bundan fazla değişen boyut atlanır
+UNEVEN_DAYS = 1.10  # dönem uzunlukları bundan fazla ayrışırsa günlük ortalama da yazılır
 EMPTY_LABEL = "(boş)"
 METHOD_NOTE = (
     "Katkılar toplamı değişime birebir eşittir. Toplam ve sayımda katkı grubun farkıdır; ortalama ve oranda "
@@ -208,7 +209,7 @@ def _dimension_summary(dimension: str, groups: list[GroupContribution], change: 
         return f"“{dimension}” boyutunda belirgin bir katkı yok."
     top = groups[0]
     expected_share = top.expected / change
-    text = (f"“{dimension}” boyutunda en büyük katkı “{top.group}”: değişimin {_pct(top.share_of_change)}'i "
+    text = (f"“{dimension}” boyutunda en büyük katkı “{top.group}”: değişimin {_pct(top.share_of_change)} kadarı "
             f"(değişim eşit yayılsaydı beklenen {_pct(expected_share)}).")
     if not additive and top.mix_effect is not None and top.rate_effect is not None:
         driver = "grup içi değişimden" if abs(top.rate_effect) >= abs(top.mix_effect) else "grubun payının değişmesinden"
@@ -253,8 +254,9 @@ def _waterfall(report: RootCauseReport) -> go.Figure | None:
 class RootCauseAnalyzer:
     def analyze(
         self, reference: pd.DataFrame, current: pd.DataFrame, reference_label: str, current_label: str,
-        metric: MetricSpec, dimensions: list[str] | None = None,
+        metric: MetricSpec, dimensions: list[str] | None = None, days: tuple[int, int] | None = None,
     ) -> RootCauseResult:
+        """`days`: dönemlerin gözlenen gün sayıları; belirgin farklıysa sayım ve toplam günlük ortalamayla da verilir."""
         _validate(reference, metric)
         if reference.empty or current.empty:
             raise ValueError("Dönemlerden birinde hiç kayıt yok.")
@@ -288,6 +290,11 @@ class RootCauseAnalyzer:
         headline = (f"{metric.label()} “{reference_label}” döneminde {_number(reference_value)}, “{current_label}” "
                     f"döneminde {_number(current_value)}: {direction}"
                     + (f" ({'+' if change > 0 else ''}{_pct(relative)})." if relative is not None and change else "."))
+        if days and min(days) > 0 and metric.kind in ("sayım", "toplam") and max(days) > UNEVEN_DAYS * min(days):
+            headline += (
+                f" Dönemlerin uzunluğu farklı ({days[0]} ve {days[1]} gün); günlük ortalama "
+                f"{_number(reference_value / days[0])} → {_number(current_value / days[1])}."
+            )
         if results and change:
             headline += " " + results[0].summary
         elif not results:

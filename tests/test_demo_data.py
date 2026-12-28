@@ -96,6 +96,13 @@ def test_autopilot_reports_injected_problems(demo_result: AutopilotResult) -> No
     assert demo_result.timeseries is not None
 
 
+def test_delivery_date_is_flagged_for_the_order_status(demo_result: AutopilotResult) -> None:
+    """Regresyon: makro F1'e geçince üç sınıflı dengesiz hedefte bu uyarı sessizce kaybolmuştu (README'deki örnek)."""
+    result = AutoMLEngine().run(demo_result.cleaned_frame, "sipariş_durumu")
+    assert result.beats_baseline and result.leakage_suspects == ["teslim_tarihi"]
+    assert "dolu olduğu kayıtların %100 kadarında hedef “Teslim edildi”" in result.leakage_warnings[0]
+
+
 def test_return_target_is_learnable_without_leakage(demo_result: AutopilotResult) -> None:
     result = AutoMLEngine().run(demo_result.cleaned_frame, "iade_edildi")
     assert result.beats_baseline and not result.leakage_warnings

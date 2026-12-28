@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from core.columns import is_identifier_name, is_key_like, is_text_series, value_text
 from core.experiment import ExperimentAnalyzer, ExperimentSpec, detect_experiment, is_label_column
 from core.formatting import decimal_tr, display_table, escape_markdown, integer_tr, percent_tr
+from core.metadata import MetadataGenerator
 from views.common import index_of, remember, remembered, require_result, stored_experiment
 
 ROW_LEVEL = "— satır düzeyi (her kayıt bağımsız) —"
@@ -22,7 +23,9 @@ st.caption(
     "uyumu (SRM) ve güç/örneklem hesabı. Randomizasyon birimi (ör. müşteri) seçilirse analiz o düzeyde yapılır."
 )
 
-group_options = [str(column) for column in cleaned.columns
+# Kişi adı, e-posta gibi sütunlar ne grup ne metrik olur; değerleri seçim listesinde de görünmez.
+usable = [column for column in cleaned.columns if not MetadataGenerator.is_sensitive_column(cleaned[column], column)]
+group_options = [str(column) for column in usable
                  if is_label_column(cleaned[column]) and 2 <= cleaned[column].nunique() <= 10]
 if not group_options:
     st.info("Deney analizi için 2–10 farklı değerli bir grup sütunu gerekir (ör. A/B).")
@@ -49,10 +52,10 @@ kind_label = left.selectbox(
 kind = kinds[kind_label]
 success_value = None
 if kind == "oran":
-    metric_options = [str(column) for column in cleaned.columns
+    metric_options = [str(column) for column in usable
                       if column != group_column and 2 <= cleaned[column].nunique() <= 20]
 else:
-    metric_options = [str(column) for column in cleaned.columns
+    metric_options = [str(column) for column in usable
                       if pd.api.types.is_numeric_dtype(cleaned[column]) and not pd.api.types.is_bool_dtype(cleaned[column])]
 if not metric_options:
     st.info("Bu metrik türü için uygun sütun yok.")

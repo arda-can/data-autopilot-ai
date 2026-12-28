@@ -244,14 +244,14 @@ def test_everyday_conditions_select_the_right_rows(sales: pd.DataFrame, question
     ("İzmit'te kaç sipariş var?", "İzmit"), ("Eskişehir'in toplam cirosu ne kadar?", "Eskişehir"),
     ("Trendyol kanalında kaç sipariş var?", "Trendyol"),  # "trend" sanılıp aylık seri çiziliyordu
     ("ayakkabı kategorisinde ortalama tutar", "ayakkabı"), ("premium müşterilerin ortalama harcaması", "premium"),
-    ("hafta sonu verilen sipariş sayısı", "hafta sonu"), ("geç teslim edilen siparişler kaç tane?", "geç"),
+    ("geç teslim edilen siparişler kaç tane?", "geç"),
     ("iki veya daha fazla adet alan sipariş sayısı", "Sayıları rakamla yazın"),
     ("en az 2 sipariş veren müşteriler", "desteklenmiyor"), ("birden fazla sipariş veren müşteri sayısı", "birden fazla"),
     ("son 5 sipariş", "son"), ("harcamayan müşteri sayısı", "harcamayan"),
     ("şehirlere göre ortalama ağırlık", "ağırlık"), ("puanı 4 ve üzeri olan siparişlerin oranı", "hesaplanamadı"),
     ("Ankara'ya göre toplam ciro", "kırılımı anlaşılamadı"), ("şehirlere ve kanala göre toplam ciro", "ikiye bölün"),
-    ("şehirlere göre aylık ciro", "birlikte gösterilemiyor"), ("teslimat ortalama kaç gün", "kaç gün"),
-    ("2024'e göre 2025'te ciro ne kadar arttı?", "Neden Değişti"), ("günlük ortalama sipariş sayısı", "tek adımda"),
+    ("şehirlere göre aylık ciro", "birlikte gösterilemiyor"), ("kaç saatte teslim ediliyor", "kaç saatte"),
+    ("2024'e göre 2025'te ciro ne kadar arttı?", "Neden Değişti"), ("şehirlere göre günlük ortalama sipariş sayısı", "tek bir sayı"),
 ])
 def test_unknown_words_stop_the_calculation(sales: pd.DataFrame, question: str, word: str) -> None:
     with pytest.raises(ValueError, match=re.escape(word)):

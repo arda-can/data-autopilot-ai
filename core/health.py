@@ -32,7 +32,7 @@ LOG_METHOD = "IQR (log ölçek)"
 _NONNEGATIVE_TOKENS = vocabulary(
     "yaş", "yaşı", "age", "fiyat", "fiyatı", "price", "adet", "adedi", "miktar", "miktarı", "quantity", "qty",
     "count", "sayı", "sayısı", "ücret", "ücreti", "tutar", "tutarı", "harcama", "cost", "fee", "stok", "stock",
-    "freight", "taksit", "installment", "installments", "payment", "ödeme", "weight", "ağırlık", "ağırlığı",
+    "maaş", "maaşı", "salary", "wage", "aidat", "freight", "taksit", "installment", "installments", "payment", "ödeme", "weight", "ağırlık", "ağırlığı",
 )
 
 

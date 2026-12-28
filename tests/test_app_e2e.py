@@ -337,3 +337,83 @@ def test_demo_button_replaces_a_selected_file(data_dir: Path, monkeypatch: pytes
     assert application.sidebar.selectbox[0].value == "-- Seçin --"
     application.sidebar.selectbox[0].select("tablo.csv").run()
     assert application.session_state["data_name"] == "tablo.csv"
+
+
+# --- Satış dışı veriler: uygulama olmayan müşteriyi, metriği ya da dönemi uydurmamalı ------------------
+
+
+@pytest.fixture(scope="module")
+def other_domains(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    rng = np.random.default_rng(5)
+    folder = tmp_path_factory.mktemp("alanlar")
+    stamps = pd.date_range("2025-03-01", periods=60 * 24, freq="h")
+    temperature = 20 + rng.normal(0, 1, len(stamps))
+    temperature[500:530] = 85
+    pd.DataFrame({
+        "Zaman": stamps.strftime("%Y-%m-%d %H:%M:%S"), "Cihaz": rng.choice(["S1", "S2", "S3"], len(stamps)),
+        "Sıcaklık (°C)": temperature.round(1), "Durum": np.where(temperature > 60, "ALARM", "OK"),
+    }).to_csv(folder / "sensor.csv", index=False)
+    people = 400
+    overtime = rng.choice(["Yes", "No"], people, p=[0.3, 0.7])
+    pd.DataFrame({
+        "EmployeeID": np.arange(1001, 1001 + people),
+        "FullName": rng.choice(["John Smith", "Mary Brown", "Ali Stone", "Sara Lee"], people),
+        "Department": rng.choice(["Sales", "IT", "HR"], people), "MonthlySalary": rng.normal(5000, 800, people).round(),
+        "OverTime": overtime,
+        "Attrition": np.where(rng.random(people) < np.where(overtime == "Yes", 0.6, 0.1), "Yes", "No"),
+    }).to_csv(folder / "ik.csv", index=False)
+    return folder
+
+
+def _open(folder: Path, name: str, monkeypatch: pytest.MonkeyPatch) -> AppTest:
+    monkeypatch.setenv("AUTOPILOT_DATA_DIR", str(folder))
+    application = AppTest.from_file(str(ROOT / "app.py"), default_timeout=TIMEOUT).run()
+    application.sidebar.selectbox[0].select(name).run()
+    _ok(application)
+    return application
+
+
+def test_sensor_log_does_not_become_customers(other_domains: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regresyon: Müşteri sayfasını açmak cihazları "müşteri", sıcaklığı "tutar" sayıp bunu yönetici raporuna yazıyordu."""
+    application = _open(other_domains, "sensor.csv", monkeypatch)
+    application.switch_page("views/musteri.py").run()
+    _ok(application)
+    assert application.selectbox(key="cust_customer").value == "— seçin —"
+    assert not application.metric
+
+    application.switch_page(ZAMAN).run()
+    _ok(application)
+    assert application.selectbox(key="ts_metric").value == "Sıcaklık (°C) ortalaması"
+    application.button(key="rc_button").click().run()
+    _ok(application)
+    assert any("“01.03.2025 – 30.03.2025” döneminde 720" in item.value for item in application.info)
+
+    application.switch_page(MODEL).run()
+    _ok(application)
+    assert "Sınıf Bazında Başarı" in [item.value for item in application.subheader]
+
+    application.switch_page(RAPOR).run()
+    assert any("müşteri analizi: yok" in item.value for item in application.caption)
+    application.button(key="report_button").click().run()
+    _ok(application)
+    page = application.session_state["report_files"]["html"].decode("utf-8")
+    assert "müşteri" not in page.lower() and "Sıcaklık (°C) ortalaması" in page
+
+    # Sütunlar elle seçilince analiz çalışır ve seçim sayfa değişince korunur.
+    application.switch_page("views/musteri.py").run()
+    for key, value in (("cust_customer", "Cihaz"), ("cust_date", "Zaman"), ("cust_amount", "Sıcaklık (°C)")):
+        application.selectbox(key=key).select(value).run()
+    _ok(application)
+    assert ("Müşteri", "3") in [(item.label, item.value) for item in application.metric]
+
+
+def test_people_are_not_offered_as_a_metric(other_domains: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regresyon: A/B testinde "FullName" metrik, çalışan adları da başarı değeri olarak listeleniyordu."""
+    application = _open(other_domains, "ik.csv", monkeypatch)
+    application.switch_page("views/deney.py").run()
+    _ok(application)
+    for key in ("ab_group", "ab_metric"):
+        assert "FullName" not in application.selectbox(key=key).options
+    application.switch_page(MODEL).run()
+    _ok(application)
+    assert application.selectbox(key="autopilot_target").value == "Attrition"
